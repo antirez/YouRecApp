@@ -440,6 +440,8 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         }
     }
     private var microphoneRetry: DispatchWorkItem?
+    private var microphoneInterrupted = false
+    private var needsAudioActivation = true
     private var recoveringMic = false
     private var lastMicIssue: String?
     private var micRecoveryStarted = 0.0
@@ -629,18 +631,29 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-            if type == .began { self?.stop(pause: true) }
-            else { self?.queue.async { if self?.wantsPreview == true { self?.configure() } } }
+            self?.queue.async {
+                guard let self, self.wantsPreview else { return }
+                if type == .began {
+                    self.microphoneInterrupted = true
+                    self.stopOnCaptureQueue(pause: true)
+                    self.releaseMicrophone()
+                } else {
+                    self.microphoneInterrupted = false
+                    self.needsAudioActivation = true
+                    self.configure()
+                }
+            }
         })
         observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             let previous = note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
             let previousIDs = previous?.inputs.map(\.uid) ?? []
             self?.queue.async {
+                guard let self, self.wantsPreview, !self.microphoneInterrupted else { return }
                 if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
-                    self?.microphoneRoute.deviceDisconnected(previousInputs: previousIDs)
+                    self.microphoneRoute.deviceDisconnected(previousInputs: previousIDs)
                 }
-                self?.scheduleMicrophoneRefresh()
+                self.scheduleMicrophoneRefresh()
             }
         })
         for name in [AVCaptureSession.wasInterruptedNotification, AVCaptureSession.runtimeErrorNotification] {
@@ -694,7 +707,10 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
                 guard let self, interruptedSession === self.activeSession else { return }
                 // Resume through the owner: starting the native session alone
                 // leaves the dual compositor inactive after background stop().
-                if self.wantsPreview { self.configure() }
+                if self.wantsPreview {
+                    self.microphoneInterrupted = false
+                    self.configure()
+                }
             }
         })
     }
@@ -834,6 +850,8 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
                 self.meterLock.lock(); self.dualLastFrame = ProcessInfo.processInfo.systemUptime; self.meterLock.unlock()
                 self.dualDeliveryWarned = false
             }
+            // iOS can return to the foreground without an interruption-ended notification.
+            self.microphoneInterrupted = false
             self.wantsPreview = true; self.playbackRequested = false
         }
         Task {
@@ -1068,8 +1086,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         guard wantsPreview else { return }
         if previewResetPending { recoverPreviewAfterReset(); return }
         guard !configured else {
-            do { try resumeSession() }
-            catch { publish { $0.error = error.localizedDescription; $0.ready = false }; return }
+            resumeSession()
             publish { $0.ready = self.activeSession.isRunning }
             return
         }
@@ -1077,7 +1094,6 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         configuring = true
         defer { configuring = false }
         do {
-            try activateRecorderAudio()
             devices = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera], mediaType: .video, position: .unspecified).devices
             guard let camera = devices.first(where: { $0.position == .back && $0.deviceType == .builtInWideAngleCamera }) ?? devices.first else { throw ProjectError.invalidMedia }
             let videoInput = try AVCaptureDeviceInput(device: camera)
@@ -1126,6 +1142,11 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     }
 
     private func activateRecorderAudio() throws {
+        #if DEBUG
+        if ProcessInfo.processInfo.systemUptime < probeCallOwnsAudioUntil {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(AVAudioSession.ErrorCode.insufficientPriority.rawValue))
+        }
+        #endif
         let audio = AVAudioSession.sharedInstance()
         var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
         if UserDefaults.standard.bool(forKey: Self.allowAudioPlaybackKey) { options.insert(.mixWithOthers) }
@@ -1137,14 +1158,13 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     func refreshAudioPlaybackPreference() {
         queue.async {
             guard self.configured, self.wantsPreview, !self.captureActive, !self.finalizing else { return }
-            do { try self.activateRecorderAudio() }
-            catch { self.publish { $0.warning = "Could not change audio playback. " + error.localizedDescription } }
+            self.needsAudioActivation = true
+            self.recoverMicrophone()
         }
     }
 
-    private func resumeSession() throws {
+    private func resumeSession() {
         refreshFramePreview()
-        try activateRecorderAudio()
         if dualEnabled {
             if !dualCapture.isDelivering {
                 meterLock.lock(); dualLastFrame = ProcessInfo.processInfo.systemUptime; meterLock.unlock()
@@ -1168,12 +1188,8 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         let serial = previewFrames.frameSerial, began = ProcessInfo.processInfo.systemUptime
         if activeSession.isRunning { activeSession.stopRunning() }
         microphoneEngine.resetAfterMediaServicesReset()
-        do { try resumeSession() }
-        catch {
-            #if DEBUG
-            traceCaptureFailure(error as NSError, event: "preview-restart-attempt")
-            #endif
-        }
+        needsAudioActivation = true
+        resumeSession()
         checkPreviewRecovery(token, attempt: attempt, serial: serial, began: began)
     }
     private func checkPreviewRecovery(_ token: UUID, attempt: Int, serial: UInt64, began: Double) {
@@ -1224,9 +1240,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         movie.queue.async { self.horizon.configure(maximum: nil) }
         if dualEnabled { dualCapture.stop() }
         if session.isRunning { session.stopRunning() }
-        microphoneRouteCheck?.cancel(); microphoneRouteCheck = nil
-        microphoneRetry?.cancel(); microphoneRetry = nil; recoveringMic = false
-        microphoneEngine.stop()
+        releaseMicrophone()
         let audio = AVAudioSession.sharedInstance()
         if playbackRequested {
             do {
@@ -1431,9 +1445,15 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             failedSegmentStart("Recording could not start. Check the camera and try again.", warning: true)
             return
         }
-        if !microphoneEngine.isRunning { recoverMicrophone() }
-        guard microphoneEngine.isRunning else {
-            failedSegmentStart("Waiting for the microphone. Try Record when the meter is active.", warning: true)
+        if !microphoneEngine.isDelivering {
+            // A tap on Record or Resume also retries if iOS omitted the end event.
+            microphoneInterrupted = false
+            if !recoveringMic { recoverMicrophone() }
+        }
+        guard microphoneEngine.isDelivering else {
+            let message = "Waiting for the microphone. Try Record when the meter is active."
+            lastMicIssue = message
+            failedSegmentStart(message, warning: true)
             return
         }
         do {
@@ -1531,17 +1551,18 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             return
         }
         #endif
-        queue.async {
-            guard self.captureActive else { return }
-            self.stopDolly(immediate:false,reason:pause ? "Move paused" : "Recording stopped")
-            // Stop wins over an automatic pause from a call, route loss or
-            // session interruption while the writer is finishing.
-            if pause && self.explicitStopRequested { return }
-            self.next = pause ? .pause : .stop
-            self.requestedStop = true
-            self.publish { $0.state = .saving }
-            if self.movie.isRecording { self.movie.stopRecording() }
-        }
+        queue.async { self.stopOnCaptureQueue(pause: pause) }
+    }
+
+    private func stopOnCaptureQueue(pause: Bool) {
+        guard captureActive else { return }
+        stopDolly(immediate: false, reason: pause ? "Move paused" : "Recording stopped")
+        // An explicit Stop wins over an automatic pause while the writer finishes.
+        if pause && explicitStopRequested { return }
+        next = pause ? .pause : .stop
+        requestedStop = true
+        publish { $0.state = .saving }
+        if movie.isRecording { movie.stopRecording() }
     }
     var mainLensAtOneX: CameraChoice? {
         guard cameras.contains(where: { $0.id == cameraID && !$0.front && $0.lens == .builtInUltraWideCamera }) else { return nil }
@@ -2619,8 +2640,17 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         catch { if requested { publish { $0.warning = "iOS could not enable recording interruption protection." } } }
     }
 
+    private func releaseMicrophone() {
+        microphoneRouteCheck?.cancel(); microphoneRouteCheck = nil
+        microphoneRetry?.cancel(); microphoneRetry = nil
+        recoveringMic = false
+        needsAudioActivation = true
+        microphoneEngine.stop()
+        publish { $0.meterAvailable = false }
+    }
+
     private func scheduleMicrophoneRefresh() {
-        guard configured, wantsPreview, !previewResetPending else { return }
+        guard configured, wantsPreview, !microphoneInterrupted, !previewResetPending else { return }
         // Port and engine notifications describe successive steps of the same
         // negotiation. Query the settled route once, on the capture queue.
         if recoveringMic { return }
@@ -2631,33 +2661,61 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     }
 
     private func recoverMicrophone(attempt: Int = 0) {
-        guard configured, wantsPreview else { return }
+        guard configured, wantsPreview, !microphoneInterrupted else { return }
         microphoneRetry?.cancel(); microphoneRetry = nil
         if attempt == 0 { micRecoveryStarted = ProcessInfo.processInfo.systemUptime }
         recoveringMic = true
-        refreshMicrophones()
         do {
+            // A call can release the camera before it releases the audio session.
+            // Activation, route selection and the tap must all be recoverable.
+            if needsAudioActivation {
+                try activateRecorderAudio()
+                needsAudioActivation = false
+            }
+            refreshMicrophones()
             try microphoneEngine.start()
-            recoveringMic = false
-            let resolved = lastMicIssue; lastMicIssue = nil
-            publish { camera in
-                camera.meterAvailable = true
-                if let resolved, camera.warning == resolved { camera.warning = nil }
-            }
         } catch {
-            let delays = [0.12, 0.25, 0.5, 0.8, 1.0]
-            if attempt < delays.count {
-                let work = DispatchWorkItem { [weak self] in self?.recoverMicrophone(attempt: attempt + 1) }
-                microphoneRetry = work
-                queue.asyncAfter(deadline: .now() + delays[attempt], execute: work)
-                return
-            }
+            retryMicrophone(after: attempt)
+            return
+        }
+        if microphoneEngine.isDelivering { microphoneRecovered(); return }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, self.wantsPreview, !self.microphoneInterrupted else { return }
+            // A route change during warm-up may have been coalesced. Re-read
+            // the current input before marking this tap healthy.
+            if self.microphoneEngine.isDelivering { self.recoverMicrophone(attempt: attempt) }
+            else { self.microphoneEngine.stop(); self.retryMicrophone(after: attempt) }
+        }
+        microphoneRetry = check
+        queue.asyncAfter(deadline: .now() + 0.9, execute: check)
+    }
+
+    private func microphoneRecovered() {
+        recoveringMic = false
+        let resolved = lastMicIssue; lastMicIssue = nil
+        publish { camera in
+            camera.meterAvailable = true
+            if let resolved, camera.warning == resolved { camera.warning = nil }
+        }
+    }
+
+    private func retryMicrophone(after attempt: Int) {
+        let delays = [0.12, 0.25, 0.5, 0.8, 1.0]
+        needsAudioActivation = true
+        if attempt >= delays.count {
             recoveringMic = false
             let message = captureActive ? "Microphone disconnected. Recording paused." : "Microphone unavailable. Check the input in the microphone menu."
-            lastMicIssue = message
-            publish { $0.meterAvailable = false; $0.warning = message }
-            if captureActive { stop(pause: true) }
+            if lastMicIssue != message {
+                lastMicIssue = message
+                publish { $0.meterAvailable = false; $0.warning = message }
+            }
+            if captureActive { stopOnCaptureQueue(pause: true) }
         }
+        // Keep checking a busy route at low frequency while the camera is open.
+        // Leaving the recorder or receiving a new interruption cancels this work.
+        let work = DispatchWorkItem { [weak self] in self?.recoverMicrophone(attempt: min(attempt + 1, delays.count)) }
+        microphoneRetry = work
+        queue.asyncAfter(deadline: .now() + (attempt < delays.count ? delays[attempt] : 5), execute: work)
     }
 
     func selectMicrophone(_ id: String) {
@@ -2690,7 +2748,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         }
     }
     private func refreshMicrophones() {
-        guard configured, wantsPreview else { return }
+        guard configured, wantsPreview, !microphoneInterrupted, !needsAudioActivation else { return }
         let audio = AVAudioSession.sharedInstance()
         let ports = audio.availableInputs ?? []
         let actual = audio.currentRoute.inputs.first
@@ -3116,6 +3174,15 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         var data = (try? Data(contentsOf: url)) ?? Data()
         if data.count > 128_000 { data = Data() }
         data.append(line); data.append(10); try? data.write(to: url, options: .atomic)
+    }
+    private var probeCallOwnsAudioUntil = 0.0
+    func probeCallHoldingAudio(for seconds: Double) async {
+        await withCheckedContinuation { continuation in queue.async {
+            self.microphoneEngine.stop()
+            try? AVAudioSession.sharedInstance().setActive(false)
+            self.probeCallOwnsAudioUntil = ProcessInfo.processInfo.systemUptime + seconds
+            continuation.resume()
+        } }
     }
     func probeMediaServicesReset() async {
         await withCheckedContinuation { continuation in queue.async {

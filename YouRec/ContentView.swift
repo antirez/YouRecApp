@@ -150,6 +150,7 @@ struct ContentView: View {
             if CommandLine.arguments.contains("--dual-capture-selftest") { await CaptureDiagnostics.dual(camera); return }
             if CommandLine.arguments.contains("--dual-assist-selftest") { await CaptureDiagnostics.dual(camera, assists: true); return }
             if CommandLine.arguments.contains("--color-selftest") { await CaptureDiagnostics.color(camera); return }
+            if CommandLine.arguments.contains("--microphone-call-selftest") { await CaptureDiagnostics.microphoneCall(camera); return }
             if CommandLine.arguments.contains("--capture-reset-selftest") { await CaptureDiagnostics.previewReset(camera); return }
             if CommandLine.arguments.contains("--front-landscape-selftest") { await CaptureDiagnostics.frontLandscape(camera); return }
             #endif
