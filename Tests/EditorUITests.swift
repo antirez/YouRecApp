@@ -9496,6 +9496,62 @@ final class EditorUITests: XCTestCase {
         XCTAssertEqual(gain.value as? String, adjusted)
     }
 
+    func testFlipCameraAcceptsOffCenterTaps() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchArguments = ["--recorder-controls-test", "--recording-safety-clock"]
+        app.launch()
+        let flip = app.buttons["recorder.flip"], lens = app.buttons["recorder.camera"]
+        let record = app.buttons["recorder.record"]
+        XCTAssertTrue(flip.waitForExistence(timeout: 25))
+        func waitFor(_ element: XCUIElement, _ predicate: NSPredicate) {
+            expectation(for: predicate, evaluatedWith: element)
+            waitForExpectations(timeout: 12)
+        }
+        func flipOnce(x: CGFloat, y: CGFloat) throws {
+            waitFor(flip, NSPredicate(format: "enabled == true"))
+            let previous = try XCTUnwrap(lens.value as? String)
+            let nextSide = previous.hasPrefix("Front") ? "Rear" : "Front"
+            XCTAssertFalse(flip.frame.intersects(lens.frame))
+            flip.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)).tap()
+            waitFor(lens, NSPredicate(format: "value BEGINSWITH %@ AND enabled == true", nextSide))
+        }
+        try flipOnce(x: 0.12, y: 0.18)
+        try flipOnce(x: 0.88, y: 0.82)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitFor(app, NSPredicate { _, _ in app.frame.width > app.frame.height })
+        try flipOnce(x: 0.88, y: 0.18)
+        try flipOnce(x: 0.12, y: 0.82)
+        useEmptyRecordingProject(in: app)
+        record.tap()
+        waitFor(record, NSPredicate(format: "label == 'Stop recording'"))
+        try flipOnce(x: 0.12, y: 0.5)
+        try flipOnce(x: 0.88, y: 0.5)
+        XCTAssertEqual(record.label, "Stop recording")
+        record.tap()
+        waitFor(record, NSPredicate(format: "label == 'Record into this project' AND enabled == true"))
+    }
+
+    func testDualSwapAcceptsOffCenterTaps() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--recorder-controls-test"]
+        app.launch()
+        XCTAssertTrue(app.buttons["recorder.settings"].waitForExistence(timeout: 25))
+        setDualMode(true, in: app)
+        let swap = app.buttons["recorder.dualSwap"]
+        XCTAssertTrue(swap.waitForExistence(timeout: 15))
+        let original = try XCTUnwrap(swap.value as? String)
+        swap.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.18)).tap()
+        XCTAssertEqual(swap.value as? String, original == "Original order" ? "Reversed order" : "Original order")
+        swap.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.82)).tap()
+        XCTAssertEqual(swap.value as? String, original)
+        setDualMode(false, in: app)
+    }
+
     func testFlipRemembersBothSides() throws {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launchArguments = ["--recorder-controls-test"]; app.launch()

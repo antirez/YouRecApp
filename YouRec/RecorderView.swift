@@ -586,7 +586,10 @@ struct RecorderView: View {
             if camera.dualActive {
                 Button { var value = camera.dualLayout; value.swapped.toggle(); camera.updateDualLayout(value) } label: {
                     Image(systemName: "arrow.triangle.swap").font(.title3).frame(width: 44, height: 44)
-                }.accessibilityLabel("Swap cameras").accessibilityIdentifier("recorder.dualSwap")
+                        .contentShape(Rectangle())
+                }.accessibilityLabel("Swap cameras")
+                    .accessibilityValue(camera.dualLayout.swapped ? "Reversed order" : "Original order")
+                    .accessibilityIdentifier("recorder.dualSwap")
                 Button { dualLayoutEditing.toggle() } label: {
                     Label("Layout", systemImage: camera.dualLayout.mode.icon).font(.subheadline).padding(.horizontal, 8).frame(minHeight: 44)
                         .background(dualLayoutEditing ? YouRecStyle.accent.opacity(0.3) : .clear, in: Capsule())
@@ -595,6 +598,7 @@ struct RecorderView: View {
             Button { camera.flipCamera() } label: {
                 Image(systemName: "camera.rotate").font(.system(size: 18, weight: .medium))
                     .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .disabled(!camera.ready || camera.busy || camera.switchingCamera || camera.oppositeCamera == nil)
             .accessibilityIdentifier("recorder.flip")
