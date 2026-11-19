@@ -619,6 +619,7 @@ struct ToolRegion: Identifiable {
     let clipID: UUID
     let range: ClosedRange<Double>
     let label: String
+    var placementParticipants: Set<UUID>?
 }
 extension EditState {
     /// Source-local recipes render each clip. Their persisted ID identifies the application.
@@ -960,7 +961,7 @@ extension EditState {
                        && Set([relation.outgoing, relation.incoming].compactMap { $0 }) == Set(plan.video)
                }) { continue }
             let id = plan.placementID ?? plan.video[0]
-            result.append(ToolRegion(tool: .placement, effectID: id, clipID: plan.video[0], range: plan.interval.seconds, label: plan.placementID == nil ? "Placement · default" : "Placement"))
+            result.append(ToolRegion(tool: .placement, effectID: id, clipID: plan.video[0], range: plan.interval.seconds, label: plan.placementID == nil ? "Placement · default" : "Placement", placementParticipants: Set(plan.video)))
         }
         for join in layout.joins {
             guard let transition = join.transition else { continue }

@@ -4924,6 +4924,8 @@ final class EditorUITests: XCTestCase {
         let magnet = app.descendants(matching: .any)["editor.snap"]
         if magnet.value as? String == "On" { magnet.tap() }
         lanes(1, 1)
+        let singleVideo = app.buttons["timeline.video.3"], singleAudio = app.buttons["timeline.audio.3"]
+        let videoHeight = singleVideo.frame.height, audioHeight = singleAudio.frame.height
         let from = timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.27))
         from.tap(); app.buttons["Move"].tap()
         let scale = (timeline.frame.width - 96) / 18
@@ -4939,7 +4941,22 @@ final class EditorUITests: XCTestCase {
             XCTAssertTrue(timeline.frame.contains(card.frame), "Visible card frame stays inside the timeline")
         } }
         app.buttons["Done"].tap(); ready(); lanes(2, 2)
-        shot("Committed overlap keeps both pictures")
+        XCTAssertEqual(singleVideo.frame.height, videoHeight, accuracy: 1)
+        XCTAssertEqual(singleAudio.frame.height, audioHeight, accuracy: 1)
+        XCTAssertEqual(singleAudio.frame.minY - singleVideo.frame.maxY, 2, accuracy: 1,
+                       "A short overlap elsewhere must never open a gutter between picture and waveform")
+        // At 4.5 s, the two AV pairs occupy four local rows. Tap the lower
+        // picture, then the upper waveform. A single click selects each linked pair.
+        let origin = timeline.coordinate(withNormalizedOffset: .zero)
+        let rowsTop = singleVideo.frame.minY - timeline.frame.minY - 2
+        let rowPitch = (videoHeight + audioHeight + 4) / 4
+        func tapOverlapRow(_ index: Int) {
+            origin.withOffset(CGVector(dx: 48 + 4.5 * scale, dy: rowsTop + (CGFloat(index) + 0.5) * rowPitch)).tap()
+        }
+        if moved.isSelected { app.buttons["editor.clearSelection"].tap() }
+        tapOverlapRow(2); XCTAssertTrue(moved.isSelected && app.buttons["timeline.audio.2"].isSelected)
+        tapOverlapRow(1); XCTAssertTrue(app.buttons["timeline.video.1"].isSelected && app.buttons["timeline.audio.1"].isSelected)
+        shot("Local overlap below the primary picture and waveform")
         XCTAssertEqual(app.staticTexts["editor.duration"].label, "0:18.00")
         app.buttons["Undo"].tap(); ready(); lanes(1, 1)
         app.buttons["Redo"].tap(); ready(); lanes(2, 2)
@@ -5296,7 +5313,8 @@ final class EditorUITests: XCTestCase {
         app.buttons["timeline.video.3"].tap()
         XCTAssertTrue(app.buttons["editor.clearSelection"].isHittable)
         openTimelinePlacement(in: app); XCTAssertTrue(layout.waitForExistence(timeout: 8)); app.buttons["Cancel"].tap()
-        app.buttons["Copy selection"].tap(); app.buttons["editor.clearSelection"].tap()
+        app.buttons["Copy selection"].tap()
+        XCTAssertFalse(app.buttons["editor.clearSelection"].exists, "Copy clears the selection")
         XCTAssertTrue(app.buttons["editor.paste"].isHittable)
         openTimelinePlacement(in: app); XCTAssertTrue(layout.waitForExistence(timeout: 8)); app.buttons["Cancel"].tap()
         seekTimeline(fraction: 0.1, in: app); XCTAssertFalse(chip.exists)

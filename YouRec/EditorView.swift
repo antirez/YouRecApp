@@ -897,7 +897,8 @@ struct EditorView: View {
         var seen = Set<String>()
         let selected = scope.ids
         selectionEffectRegions = timelineRegions.filter { region in
-            selected.contains(region.clipID) && (scope.range.map { $0.intersection(EditInterval(region.range)) != nil } ?? true)
+            let includesClip = selected.contains(region.clipID) || region.placementParticipants?.isDisjoint(with: scope.video) == false
+            return includesClip && (scope.range.map { $0.intersection(EditInterval(region.range)) != nil } ?? true)
                 && seen.insert(region.tool.rawValue + region.effectID.uuidString).inserted
         }
     }

@@ -87,11 +87,12 @@ struct EditorTimeline: UIViewRepresentable {
 
 private struct LaneGeometry {
     let heights: [CGFloat]
-    init(_ model: EditorTimeline, lanes: [TimelineLane]) {
+    init(_ model: EditorTimeline, lanes: [TimelineLane], compactHeight: CGFloat? = nil) {
         let count = (lanes.map(\.row).max() ?? 1) + 1
-        let area = model.portraitLaneSizing ? min(model.laneAreaHeight, max(144, Double(count) * 36)) : model.laneAreaHeight
+        let available = model.portraitLaneSizing ? min(model.laneAreaHeight, max(144, Double(count) * 36)) : model.laneAreaHeight
         // The usual two-picture/two-sound overlap fits without hiding a lane.
-        let pitch = max(36, min(46, area / CGFloat(count)))
+        let area = compactHeight ?? available
+        let pitch = max(compactHeight == nil ? 36 : 32, min(46, area / CGFloat(count)))
         var result = [CGFloat](repeating: pitch, count: count)
         // Use spare room for larger video thumbnails regardless of selection. A tap,
         // range or multi-selection must not resize rows or move other hit targets.
@@ -106,6 +107,113 @@ private struct LaneGeometry {
     func top(_ row: Int) -> CGFloat { heights.prefix(row).reduce(0, +) }
     func height(_ row: Int) -> CGFloat { heights.indices.contains(row) ? heights[row] : 46 }
     func row(at y: CGFloat) -> Int { heights.indices.first { y < top($0) + heights[$0] } ?? heights.count }
+}
+
+/// A change of vertical layout is a drawing boundary, never a cut in the edit.
+/// Each card keeps its full interval and source clock across adjacent sections.
+private struct TimelineDisplaySection {
+    let interval: EditInterval
+    let lanes: [TimelineLane]
+    let geometry: LaneGeometry
+    let links: TimelineLinkLayout
+}
+
+private struct TimelineDisplay {
+    let sections: [TimelineDisplaySection]
+    let height: CGFloat
+
+    init(_ model: EditorTimeline, lanes: [TimelineLane]) {
+        let full = EditInterval(.zero, model.edit.timeline.duration)
+        let geometry = LaneGeometry(model, lanes: lanes)
+        let links = model.edit.timeline.links
+        let pictures = Set(lanes.filter { !$0.audio }.map(\.row))
+        let sounds = Set(lanes.filter(\.audio).map(\.row))
+        // A lifted Move selection needs stable rows as its edges cross other clips.
+        if model.moving || (pictures.count <= 1 && sounds.count <= 1) {
+            sections = [.init(interval: full, lanes: lanes, geometry: geometry,
+                              links: TimelineLinkLayout(lanes: lanes, links: links))]
+            height = geometry.total
+            return
+        }
+
+        // Give ordinary picture and sound exactly the space they would have in
+        // a single-track project. Extra pictures occupy rows below that pair.
+        var ordinary: [TimelineLane] = []
+        if var video = lanes.first(where: { !$0.audio }) { video.row = 0; ordinary.append(video) }
+        if var audio = lanes.first(where: \.audio) { audio.row = 1; ordinary.append(audio) }
+        height = LaneGeometry(model, lanes: ordinary).total
+        let normalHeight = height
+        let groups = Dictionary(uniqueKeysWithValues: links.flatMap { link in link.members.map { ($0, link.id) } })
+        let groupsByID = Dictionary(uniqueKeysWithValues: links.map { ($0.id, $0) })
+        let follows = Dictionary(uniqueKeysWithValues: model.edit.timeline.audio.compactMap { sound in
+            sound.followsVideo.map { (sound.id, $0) }
+        })
+        var events: [EditTime: [(index: Int, enters: Bool)]] = [:]
+        for (index, lane) in lanes.enumerated() where !lane.interval.isEmpty {
+            events[lane.interval.start, default: []].append((index, true))
+            events[lane.interval.end, default: []].append((index, false))
+        }
+        var result: [TimelineDisplaySection] = [], active = IndexSet(), participants = IndexSet()
+        var previousRows: [Int] = [], sectionStart = EditTime.zero
+        func finish(at end: EditTime) {
+            guard sectionStart < end else { return }
+            let rowMap = Dictionary(uniqueKeysWithValues: previousRows.enumerated().map { ($0.element, $0.offset) })
+            let cards = participants.map { index -> TimelineLane in
+                var lane = lanes[index]; lane.row = rowMap[lane.row]!; return lane
+            }
+            let localLinks = Set(cards.compactMap { groups[$0.id] }).compactMap { groupsByID[$0] }
+            result.append(.init(interval: EditInterval(sectionStart, end), lanes: cards,
+                                geometry: LaneGeometry(model, lanes: cards, compactHeight: normalHeight),
+                                links: TimelineLinkLayout(lanes: cards, links: localLinks)))
+        }
+        for edge in events.keys.sorted() {
+            for event in events[edge]! {
+                if event.enters { active.insert(event.index) } else { active.remove(event.index) }
+            }
+            let items = active.map { lanes[$0] }
+            var audio = items.filter(\.audio).sorted { $0.row < $1.row }
+            func paired(_ picture: TimelineLane, _ sound: TimelineLane) -> Bool {
+                follows[sound.id] == picture.id || (groups[picture.id] != nil && groups[picture.id] == groups[sound.id])
+            }
+            // Put an established shot first. For shots that begin together,
+            // keep the one with its soundtrack in the primary picture/sound pair.
+            let pairedPictures = Set(items.filter { picture in !picture.audio && audio.contains { paired(picture, $0) } }.map(\.id))
+            let video = items.filter { !$0.audio }.sorted { a, b in
+                if a.interval.start != b.interval.start { return a.interval.start < b.interval.start }
+                if pairedPictures.contains(a.id) != pairedPictures.contains(b.id) { return pairedPictures.contains(a.id) }
+                return a.row > b.row
+            }
+            var rows: [Int] = []
+            for picture in video {
+                rows.append(picture.row)
+                let match = audio.firstIndex { paired(picture, $0) }
+                if let match { rows.append(audio.remove(at: match).row) }
+                else if rows.count == 1, let independent = audio.firstIndex(where: { sound in
+                    !video.contains { paired($0, sound) }
+                }) {
+                    rows.append(audio.remove(at: independent).row)
+                }
+            }
+            if video.isEmpty { rows.append(-1) } // retain the picture insertion target in gaps
+            rows.append(contentsOf: audio.map(\.row))
+            if rows != previousRows {
+                finish(at: edge); sectionStart = edge; previousRows = rows; participants = active
+            } else { participants.formUnion(active) }
+        }
+        finish(at: full.end)
+        sections = result
+    }
+
+    func at(_ time: EditTime) -> TimelineDisplaySection? {
+        let index = sections.prefixEnd { $0.interval.end <= time }.endIndex
+        return index < sections.count ? sections[index] : sections.last
+    }
+
+    func visible(from start: Double, to end: Double) -> ArraySlice<TimelineDisplaySection> {
+        let first = sections.prefixEnd { $0.interval.end.seconds < start }.endIndex
+        let last = sections.prefixEnd { $0.interval.start.seconds <= end }.endIndex
+        return sections[first..<last]
+    }
 }
 
 private func laneCard(_ lane: TimelineLane, edges: TimelineLinkLayout.Edges, layout: LaneGeometry,
@@ -157,13 +265,15 @@ private struct TimelineTransitionMarker {
 // Drawing, touch and VoiceOver use the same compact marker geometry.
 private func transitionMarkers(_ model: EditorTimeline, width: CGFloat, offset: CGPoint,
                                addSites: [(site: VideoInsertionSite, frame: CGRect)], joins: [TransitionJoin],
-                               lanes: [TimelineLane], layout: LaneGeometry) -> [TimelineTransitionMarker] {
+                               display: TimelineDisplay) -> [TimelineTransitionMarker] {
     guard !model.moving else { return [] }
     let viewport = editorViewport(width: width, duration: model.viewportDuration, requestedScale: model.pointsPerSecond)
     return joins.compactMap { join in
         guard join.transition != nil else { return nil }
         let ids = [join.outgoingID, join.incomingID].compactMap { $0 }
-        let rows = Set(lanes.filter { !$0.audio && ids.contains($0.id) }.map(\.row)).sorted()
+        guard let section = display.at(EditTime(join.time)) else { return nil }
+        let layout = section.geometry
+        let rows = Set(section.lanes.filter { !$0.audio && ids.contains($0.id) }.map(\.row)).sorted()
         guard let row = rows.first else { return nil }
         let x = viewport.x(join.time, offset: offset.x)
         let y = layout.top(row) + timelineRulerHeight - offset.y
@@ -180,9 +290,14 @@ private func transitionMarkers(_ model: EditorTimeline, width: CGFloat, offset: 
             hit.origin.x = join.edge < 0 ? x - 1 : x + 1 - hit.width
         }
         hit = hit.intersection(CGRect(x: 0, y: y + 2, width: width, height: max(0, layout.height(row) - 2)))
-        let a = viewport.x(join.videoRange.lowerBound, offset: offset.x)
-        let b = viewport.x(join.videoRange.upperBound, offset: offset.x)
-        let lines = rows.map { CGRect(x: a, y: layout.top($0) + timelineRulerHeight - offset.y + layout.height($0) - 3, width: max(1, b - a), height: 2) }
+        let lines = display.visible(from: join.videoRange.lowerBound, to: join.videoRange.upperBound).flatMap { part -> [CGRect] in
+            let a = viewport.x(max(part.interval.start.seconds, join.videoRange.lowerBound), offset: offset.x)
+            let b = viewport.x(min(part.interval.end.seconds, join.videoRange.upperBound), offset: offset.x)
+            guard b > a else { return [] }
+            let joinRows = Set(part.lanes.filter { !$0.audio && ids.contains($0.id) }.map(\.row))
+            return joinRows.map { CGRect(x: a, y: part.geometry.top($0) + timelineRulerHeight - offset.y + part.geometry.height($0) - 3,
+                                         width: max(1, b - a), height: 2) }
+        }
         return TimelineTransitionMarker(join: join, frame: frame, hitFrame: hit, durationLines: lines)
     }
 }
@@ -243,7 +358,7 @@ private final class TimelineSpanButton: UIButton {
 final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     private let scroll = UIScrollView()
     private let drawing = TimelineDrawing()
-    private let rangeBand = UIView()
+    private let rangeBand = CAShapeLayer()
     private let rangeStart = EffectRangeHandle(start: true), rangeEnd = EffectRangeHandle(start: false)
     private var rangeDrag: (edge: EditorRangeTiming.Edge, time: Double, offset: CGFloat)?
     private var rangeFinger: CGFloat = 0, rangeDelta: CGFloat = 0
@@ -292,7 +407,9 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
     private var laneTimeline: TrackTimeline?
     private var movingLanes: TimelineSelection?
     private var hitLanes: [TimelineLane] = []
-    private var hitGeometry: LaneGeometry?
+    private var layoutArea: CGFloat?
+    private var portraitSizing = false
+    private var hitSection: TimelineDisplaySection? { drawing.display?.at(EditTime(model?.playhead ?? 0)) }
     private var model: EditorTimeline?
     private var programmatic = false
     private var pinching = false
@@ -325,7 +442,7 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         overflow.layer.cornerRadius = 10; overflow.addTarget(self, action: #selector(revealLanes), for: .touchUpInside)
         overflow.accessibilityLabel = "Show more timeline lanes"; addSubview(overflow)
         addSubview(span)
-        rangeBand.isUserInteractionEnabled = false; rangeBand.layer.borderWidth = 2; addSubview(rangeBand)
+        rangeBand.lineWidth = 2; layer.addSublayer(rangeBand)
         for handle in [rangeStart, rangeEnd] {
             addSubview(handle)
             let edge = handle.start ? EditorRangeTiming.Edge.start : .end
@@ -399,16 +516,19 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
     override func layoutSubviews() { super.layoutSubviews(); scroll.frame = bounds; drawing.frame = bounds; if let model { configure(model) } }
     private func prepareLanes(_ value: EditorTimeline) {
         let moving = value.moving ? value.selected : nil
-        if laneTimeline != value.edit.timeline || movingLanes != moving {
+        let edited = laneTimeline != value.edit.timeline || movingLanes != moving
+        if edited {
             laneTimeline = value.edit.timeline; movingLanes = moving
             hitLanes = timelineLanes(value.edit.timeline, moving: moving)
-            drawing.lanes = hitLanes
-            drawing.links = TimelineLinkLayout(lanes: hitLanes, links: value.edit.timeline.links)
+        }
+        if edited || layoutArea != value.laneAreaHeight || portraitSizing != value.portraitLaneSizing {
+            layoutArea = value.laneAreaHeight; portraitSizing = value.portraitLaneSizing
+            drawing.display = TimelineDisplay(value, lanes: hitLanes)
         }
     }
     func laneHeight(for value: EditorTimeline) -> CGFloat {
         prepareLanes(value)
-        return LaneGeometry(value, lanes: hitLanes).total
+        return drawing.display?.height ?? 0
     }
     func configure(_ value: EditorTimeline) {
         if gain != nil, model?.gainIdentity != value.gainIdentity || !value.gainEnabled || value.moving {finishGain(apply:false)}
@@ -430,9 +550,8 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         span.frame = CGRect(x:max(0,bounds.width-48),y:timelineRulerHeight+2,width:44,height:44)
         span.configure(width:bounds.width,duration:value.viewportDuration,scale:value.pointsPerSecond,select:value.zoom)
         let view = viewport, lanes = hitLanes
-        hitGeometry = LaneGeometry(value, lanes: lanes)
         programmatic = true
-        scroll.contentSize = CGSize(width: max(view.contentWidth, value.edit.duration * view.scale + 2 * view.inset), height: max(bounds.height, (hitGeometry?.total ?? 0) + timelineRulerHeight))
+        scroll.contentSize = CGSize(width: max(view.contentWidth, value.edit.duration * view.scale + 2 * view.inset), height: max(bounds.height, scroll.contentSize.height))
         #if targetEnvironment(macCatalyst)
         if !scroll.isDragging && !scroll.isDecelerating && timelineDragOrigin == nil && rulerPress == nil && drag == nil && gain == nil && value.effectRange == nil {
             let changedTime = previous?.playhead != value.playhead
@@ -462,8 +581,8 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         }
         #endif
         if value.selection == nil, value.selected.ids != previousSelection, !value.selected.isEmpty, !value.moving, gain == nil,
-           let lane = lanes.first(where: { value.selected.ids.contains($0.id) }) {
-            let layout = LaneGeometry(value, lanes: lanes)
+           let section = hitSection, let lane = section.lanes.first(where: { value.selected.ids.contains($0.id) && $0.interval.contains(EditTime(value.playhead)) }) {
+            let layout = section.geometry
             let top = layout.top(lane.row), bottom = top + layout.height(lane.row)
             if top < scroll.contentOffset.y { scroll.contentOffset.y = top }
             else if bottom > scroll.contentOffset.y + bounds.height - timelineRulerHeight { scroll.contentOffset.y = bottom - bounds.height + timelineRulerHeight }
@@ -497,16 +616,20 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         redraw(); showGain()
     }
     private func redraw() {
-        let layout = hitGeometry
+        let visible = drawing.display?.visible(from: viewport.time(0, offset: scroll.contentOffset.x),
+                                               to: viewport.time(bounds.width, offset: scroll.contentOffset.x))
+        let layout = visible?.max { $0.geometry.total < $1.geometry.total }?.geometry ?? hitSection?.geometry
+        let contentHeight = max(bounds.height, (layout?.total ?? 0) + timelineRulerHeight)
+        if scroll.contentSize.height != contentHeight { scroll.contentSize.height = contentHeight }
         let hidden = layout.map { l in l.heights.indices.filter { l.top($0) + l.height($0) + timelineRulerHeight > bounds.height + scroll.contentOffset.y }.count } ?? 0
         overflow.isHidden = scroll.contentSize.height <= bounds.height + 1
         overflow.setTitle(hidden > 0 ? "⌄ +\(hidden) lanes" : "⌃ Top lanes", for: .normal)
         overflow.frame = CGRect(x: max(0, bounds.width - 108), y: bounds.height - 30, width: 104, height: 30)
         drawing.boundaryMarkers = MoveBoundaryMarker.visible(model?.boundaryChoices ?? [], viewport: viewport, offset: scroll.contentOffset.x, width: bounds.width)
-        drawing.addSites = insertionMarkers(layout: layout)
-        if let model, let layout, !drawing.joins.isEmpty {
+        drawing.addSites = insertionMarkers()
+        if let model, let display = drawing.display, !drawing.joins.isEmpty {
             drawing.markers = transitionMarkers(model, width: bounds.width, offset: scroll.contentOffset, addSites: drawing.addSites,
-                                               joins: drawing.joins, lanes: hitLanes, layout: layout)
+                                               joins: drawing.joins, display: display)
         } else { drawing.markers = [] }
         requestDetail()
         drawing.model = model; drawing.offset = scroll.contentOffset; drawing.drag = drag.map { ($0.id, $0.left, dragDelta) }; drawing.refreshFilmstrip()
@@ -516,17 +639,18 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         updateBladeCursor()
         #endif
     }
-    private func insertionMarkers(layout: LaneGeometry?) -> [(site: VideoInsertionSite, frame: CGRect)] {
-        guard let model, model.blade == nil, model.addVideo != nil, !model.moving, gain == nil, drag == nil, let layout, bounds.width >= 44 else { return [] }
-        let lane = CGRect(x: 0, y: timelineRulerHeight - scroll.contentOffset.y, width: bounds.width, height: layout.height(0))
-            .intersection(CGRect(x: 0, y: timelineRulerHeight, width: bounds.width, height: max(0, bounds.height - timelineRulerHeight)))
-        guard !lane.isNull, lane.height >= 28 else { return [] }
+    private func insertionMarkers() -> [(site: VideoInsertionSite, frame: CGRect)] {
+        guard let model, model.blade == nil, model.addVideo != nil, !model.moving, gain == nil, drag == nil, let display = drawing.display, bounds.width >= 44 else { return [] }
         let view = viewport
         func x(_ time: EditTime) -> CGFloat { view.x(time.seconds, offset: scroll.contentOffset.x) }
         var result: [(site: VideoInsertionSite, frame: CGRect)] = []
         func add(_ site: VideoInsertionSite, between left: CGFloat, and right: CGFloat, edge: Bool = false) {
             let a = max(0, left), b = min(bounds.width, right)
             guard b - a >= 44 - 0.0001 else { return }
+            guard let layout = display.at(EditTime(view.time((a + b) / 2, offset: scroll.contentOffset.x)))?.geometry else { return }
+            let lane = CGRect(x: 0, y: timelineRulerHeight - scroll.contentOffset.y, width: bounds.width, height: layout.height(0))
+                .intersection(CGRect(x: 0, y: timelineRulerHeight, width: bounds.width, height: max(0, bounds.height - timelineRulerHeight)))
+            guard !lane.isNull, lane.height >= 28 else { return }
             let h = edge ? 44 : min(44, lane.height)
             var frame = CGRect(x: (a + b - 44)/2, y: lane.midY - h/2, width: 44, height: h)
             if frame.intersects(span.frame) {
@@ -596,15 +720,28 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
             return
         }
         accessibleBoundaries.removeAll(keepingCapacity: true)
-        guard let layout = hitGeometry else { return }
+        guard let display = drawing.display else { return }
         let lanes = hitLanes, viewport = viewport
         let visible = CGRect(x: 0, y: timelineRulerHeight, width: bounds.width, height: max(0, bounds.height - timelineRulerHeight))
         let ids = Set(lanes.map(\.id)); accessibleItems = accessibleItems.filter { ids.contains($0.key) }
+        // A clip can step between rows. VoiceOver gets one target per clip,
+        // located wholly inside its largest on-screen piece.
+        var targets: [UUID: (CGRect, TimelineLinkLayout.Edges)] = [:]
+        for section in display.visible(from: viewport.time(0, offset: scroll.contentOffset.x),
+                                       to: viewport.time(bounds.width, offset: scroll.contentOffset.x)) {
+            let a = viewport.x(section.interval.start.seconds, offset: scroll.contentOffset.x)
+            let b = viewport.x(section.interval.end.seconds, offset: scroll.contentOffset.x)
+            let strip = visible.intersection(CGRect(x: a, y: visible.minY, width: b-a, height: visible.height))
+            for lane in section.lanes {
+                let edges = section.links.edges[lane.id] ?? .init()
+                let card = laneCard(lane, edges: edges, layout: section.geometry, viewport: viewport,
+                                    offset: scroll.contentOffset, width: bounds.width).intersection(strip)
+                guard !card.isNull, card.width >= 1, card.height >= 1 else { continue }
+                if card.width > (targets[lane.id]?.0.width ?? 0) { targets[lane.id] = (card, edges) }
+            }
+        }
         for lane in lanes {
-            let edges = drawing.links.edges[lane.id] ?? .init()
-            let card = laneCard(lane, edges: edges, layout: layout, viewport: viewport, offset: scroll.contentOffset,
-                                width: bounds.width).intersection(visible)
-            guard !card.isNull, card.width >= 1, card.height >= 1 else { continue }
+            guard let (card, edges) = targets[lane.id] else { continue }
             let item = accessibleItems[lane.id] ?? TimelineItemAccessibilityElement(accessibilityContainer: self)
             accessibleItems[lane.id] = item
             item.accessibilityIdentifier = "timeline.\(lane.audio ? "audio" : "video").\(lane.number)"
@@ -674,24 +811,45 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         accessibilityElements = elements
     }
     private func layoutEffectHandles() {
-        guard let model, let edit = model.effectRange else {
+        guard let model, let edit = model.effectRange, let display = drawing.display else {
             rangeStart.isHidden = true; rangeEnd.isHidden = true; rangeBand.isHidden = true
             return
         }
         let visible = edit.timing.range
         let left = viewport.x(visible.lowerBound, offset: scroll.contentOffset.x)
         let right = viewport.x(visible.upperBound, offset: scroll.contentOffset.x)
-        let row = hitLanes.first { $0.id == edit.region.clipID }?.row ?? 0
-        let y = max(timelineRulerHeight, min(bounds.height - 44, timelineRulerHeight + (hitGeometry?.top(row) ?? 0) - scroll.contentOffset.y))
-        let h = max(44, min((hitGeometry?.height(row) ?? 60), bounds.height - y))
+        func rowBounds(in section: TimelineDisplaySection, at time: EditTime) -> CGRect {
+            let lane = section.lanes.first { $0.id == edit.region.clipID && $0.interval.contains(time) }
+                ?? section.lanes.first { edit.eligible.contains($0.id) && $0.interval.contains(time) }
+            let row = lane?.row ?? (edit.hasPicture ? 0 : 1)
+            return CGRect(x: 0, y: timelineRulerHeight + section.geometry.top(row) - scroll.contentOffset.y,
+                          width: bounds.width, height: section.geometry.height(row))
+        }
         let tint = UIColor(edit.region.tool.tint)
-        let low = max(0, left), high = min(bounds.width, right)
-        rangeBand.isHidden = high <= low
-        rangeBand.frame = CGRect(x: low, y: y + 2, width: max(0, high - low), height: h - 4)
-        rangeBand.layer.borderColor = tint.cgColor
-        rangeBand.backgroundColor = tint.withAlphaComponent(0.12)
+        let path = CGMutablePath()
+        let from = max(visible.lowerBound, viewport.time(0, offset: scroll.contentOffset.x))
+        let to = min(visible.upperBound, viewport.time(bounds.width, offset: scroll.contentOffset.x))
+        if from < to {
+            for section in display.visible(from: from, to: to) {
+                let a = max(from, section.interval.start.seconds), b = min(to, section.interval.end.seconds)
+                guard a < b else { continue }
+                var band = rowBounds(in: section, at: EditTime((a + b) / 2))
+                band.origin.x = viewport.x(a, offset: scroll.contentOffset.x)
+                band.size.width = (b - a) * viewport.scale
+                path.addRect(band.insetBy(dx: 1, dy: 2))
+            }
+        }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        rangeBand.frame = bounds; rangeBand.path = path; rangeBand.isHidden = path.isEmpty
+        rangeBand.fillColor = tint.withAlphaComponent(0.12).cgColor; rangeBand.strokeColor = tint.cgColor
+        CATransaction.commit()
         for handle in [rangeStart, rangeEnd] {
             let start = handle === rangeStart
+            let time = start ? EditTime(visible.lowerBound) : EditTime(visible.upperBound) - EditTime(ticks: 1)
+            guard let section = display.at(time) else { handle.isHidden = true; continue }
+            let band = rowBounds(in: section, at: time)
+            let y = max(timelineRulerHeight, min(bounds.height - 44, band.minY))
+            let h = max(44, min(band.height, bounds.height - y))
             let x = start ? left : right
             // The two grab areas extend away from a short interval. If both are
             // at a screen edge, stagger them vertically so each remains reachable.
@@ -842,8 +1000,9 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         let position = point.x + scroll.contentOffset.x - viewport.inset
         guard position >= 0, position < viewport.duration * viewport.scale else { return nil }
         let time = EditTime(viewport.time(point.x, offset: scroll.contentOffset.x))
-        guard let row = hitGeometry?.row(at: point.y + scroll.contentOffset.y - timelineRulerHeight) else { return nil }
-        return hitLanes.first { $0.row == row && $0.interval.contains(time) }
+        guard let section = drawing.display?.at(time) else { return nil }
+        let row = section.geometry.row(at: point.y + scroll.contentOffset.y - timelineRulerHeight)
+        return section.lanes.first { $0.row == row && $0.interval.contains(time) }
     }
     private func transition(at point: CGPoint) -> TimelineTransitionMarker? {
         guard point.y >= timelineRulerHeight else { return nil }
@@ -909,16 +1068,21 @@ final class TimelineSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         if model.moving, let lane = item(at: point), model.selected.ids.contains(lane.id) { return (lane.id, nil) }
         guard !model.moving, model.selection == nil, model.selected.video.count <= 1,
               model.selected.audio.count <= 1, point.y >= timelineRulerHeight, transition(at: point) == nil else { return nil }
-        guard let geometry = hitGeometry else { return nil }
+        guard let display = drawing.display else { return nil }
         let laneY = point.y + scroll.contentOffset.y - timelineRulerHeight
-        let row = geometry.row(at: laneY)
-        guard geometry.heights.indices.contains(row), abs(laneY - geometry.top(row) - geometry.height(row) / 2) <= 22 else { return nil }
-        for lane in hitLanes where lane.row == row && model.selected.ids.contains(lane.id) {
+        for lane in hitLanes where model.selected.ids.contains(lane.id) {
             let left = viewport.x(lane.interval.start.seconds, offset: scroll.contentOffset.x), right = viewport.x(lane.interval.end.seconds, offset: scroll.contentOffset.x)
             guard right - left >= 44 else { continue }
             let leftDistance = lane.trimsLeft && left >= 0 && left < bounds.width ? abs(point.x - left) : .infinity
             let rightDistance = lane.trimsRight && right > 0 && right <= bounds.width ? abs(point.x - right) : .infinity
-            if min(leftDistance, rightDistance) <= 22 { return (lane.id, leftDistance <= rightDistance) }
+            let isLeft = leftDistance <= rightDistance
+            let edge = isLeft ? lane.interval.start : lane.interval.end - EditTime(ticks: 1)
+            guard min(leftDistance, rightDistance) <= 22, let section = display.at(edge),
+                  let row = section.lanes.first(where: { $0.id == lane.id })?.row else { continue }
+            let geometry = section.geometry
+            if abs(laneY - geometry.top(row) - geometry.height(row) / 2) <= min(22, geometry.height(row) / 2) {
+                return (lane.id, isLeft)
+            }
         }
         return nil
     }
@@ -1173,10 +1337,11 @@ extension TimelineSurface {
             ownsBladeCursor = true
             let time = TimelineEditing.quantize(viewport.time(point.x, offset: scroll.contentOffset.x))
             let cut = EditTime(time)
-            if let geometry = hitGeometry, lane.interval.start < cut, cut < lane.interval.end,
+            if let section = drawing.display?.at(cut), lane.interval.start < cut, cut < lane.interval.end,
                model.bladeLayout?.transition(at: time) == nil {
                 let members = model.edit.timeline.links.first { $0.members.contains(lane.id) }?.members ?? [lane.id]
-                let spans = hitLanes.compactMap { target -> ClosedRange<CGFloat>? in
+                let geometry = section.geometry
+                let spans = section.lanes.compactMap { target -> ClosedRange<CGFloat>? in
                     guard members.contains(target.id), target.interval.start < cut, cut < target.interval.end else { return nil }
                     let y = timelineRulerHeight + geometry.top(target.row) - scroll.contentOffset.y
                     let top = max(timelineRulerHeight, y + 2), bottom = min(bounds.height, y + geometry.height(target.row))
@@ -1402,8 +1567,7 @@ private final class TimelineDrawing: UIView {
         }
     }
 
-    var lanes: [TimelineLane] = []
-    var links = TimelineLinkLayout(lanes: [], links: [])
+    var display: TimelineDisplay?
     var boundaryMarkers: [MoveBoundaryMarker] = []
     var addSites: [(site: VideoInsertionSite, frame: CGRect)] = []
     var gainPreview: WaveformGainPreview?
@@ -1459,273 +1623,287 @@ private final class TimelineDrawing: UIView {
             #endif
         }
         context.saveGState(); context.clip(to: CGRect(x: 0, y: timelineRulerHeight, width: bounds.width, height: max(0, bounds.height - timelineRulerHeight)))
-        let layout = LaneGeometry(model, lanes: lanes)
-        let trackBottom = max(timelineRulerHeight,min(bounds.height,timelineRulerHeight + layout.total - offset.y))
-        var seams: [CGPath] = []
-        for lane in lanes {
-            guard lane.interval.end.seconds >= start, lane.interval.start.seconds <= end else { continue }
-            let regions = regionsByClip[lane.id] ?? []
-            let rowHeight = layout.height(lane.row)
-            let y = layout.top(lane.row) + timelineRulerHeight - offset.y
-            guard y + rowHeight >= timelineRulerHeight, y <= bounds.height else { continue }
-            let left = x(lane.interval.start.seconds), right = x(lane.interval.end.seconds)
-            let contentLeft = x(lane.contentInterval.start.seconds)
-            let edges = links.edges[lane.id] ?? .init()
-            let card = laneCard(lane, edges: edges, layout: layout, viewport: view, offset: offset, width: bounds.width)
-            guard full || card.insetBy(dx: -5, dy: -3).intersects(rect) else { continue }
-            var corners: UIRectCorner = []
-            if edges.previous == nil {
-                if !edges.joinsAbove { corners.insert(.topLeft) }
-                if !edges.joinsBelow { corners.insert(.bottomLeft) }
-            }
-            if edges.next == nil {
-                if !edges.joinsAbove { corners.insert(.topRight) }
-                if !edges.joinsBelow { corners.insert(.bottomRight) }
-            }
-            let path = UIBezierPath(roundedRect: card, byRoundingCorners: corners, cornerRadii: CGSize(width: 5, height: 5)).cgPath
-            context.saveGState(); context.addPath(path); context.clip()
-            context.setFillColor(UIColor(white: lane.audio ? 0.12 : 0.18, alpha: 1).cgColor); context.fill(card)
-            if lane.audio, let wave = model.waves[lane.source] {
+        guard let display else { context.restoreGState(); return }
+        func bottom(at time: Double) -> CGFloat {
+            let height = display.at(EditTime(time))?.geometry.total ?? display.height
+            return max(timelineRulerHeight, min(bounds.height, timelineRulerHeight + height - offset.y))
+        }
+        func drawSection(_ section: TimelineDisplaySection, from start: Double, to end: Double) {
+            let layout = section.geometry, lanes = section.lanes, links = section.links
+            var seams: [CGPath] = []
+            for lane in lanes {
+                guard lane.interval.end.seconds >= start, lane.interval.start.seconds <= end else { continue }
+                let regions = regionsByClip[lane.id] ?? []
+                let rowHeight = layout.height(lane.row)
+                let y = layout.top(lane.row) + timelineRulerHeight - offset.y
+                guard y + rowHeight >= timelineRulerHeight, y <= bounds.height else { continue }
+                let left = x(lane.interval.start.seconds), right = x(lane.interval.end.seconds)
+                let contentLeft = x(lane.contentInterval.start.seconds)
+                let edges = links.edges[lane.id] ?? .init()
+                let card = laneCard(lane, edges: edges, layout: layout, viewport: view, offset: offset, width: bounds.width)
+                guard full || card.insetBy(dx: -5, dy: -3).intersects(rect) else { continue }
+                var corners: UIRectCorner = []
+                if edges.previous == nil {
+                    if !edges.joinsAbove { corners.insert(.topLeft) }
+                    if !edges.joinsBelow { corners.insert(.bottomLeft) }
+                }
+                if edges.next == nil {
+                    if !edges.joinsAbove { corners.insert(.topRight) }
+                    if !edges.joinsBelow { corners.insert(.bottomRight) }
+                }
+                let path = UIBezierPath(roundedRect: card, byRoundingCorners: corners, cornerRadii: CGSize(width: 5, height: 5)).cgPath
+                context.saveGState(); context.addPath(path); context.clip()
+                context.setFillColor(UIColor(white: lane.audio ? 0.12 : 0.18, alpha: 1).cgColor); context.fill(card)
+                if lane.audio, let wave = model.waves[lane.source] {
+                    let audio = model.edit.timeline.audio.first { $0.id == lane.id }
+                    let censors = audio.map { model.edit.timeline.censorSpans(for: $0) } ?? []
+                    let enhancements = audio?.enhancements.map { ($0.interval, TrackRenderer.audioKey(source: lane.source, effects: $0.effects)) } ?? []
+                    let sourceName = model.sources.first { $0.id == lane.source }?.filename ?? ""
+                    let originalKey = "\(lane.source):original"
+                    let mappingDuration = lane.mapping.duration.seconds
+                    // The clip badge overlays the wave; it does not reserve a label
+                    // row. Use the full card symmetrically, with a small edge inset.
+                    let half = max(1, (card.height - 6) / 2), center = card.midY
+                    context.setStrokeColor(UIColor.systemMint.withAlphaComponent(audio?.muted == true ? 0.25 : 0.85).cgColor); context.setLineWidth(1)
+                    let firstPixel = left + max(0, ceil(max(x(start), 0, rect.minX - 1) - left))
+                    for px in stride(from: firstPixel, to: min(x(end), bounds.width, right, rect.maxX + 1), by: 1) {
+                        let a = lane.mapping.source(at: EditTime(max(0, (px - contentLeft) / view.scale))) ?? 0
+                        let b = lane.mapping.source(at: EditTime(min(mappingDuration, (px - contentLeft + 1) / view.scale))) ?? a
+                        var runStart = 0.0
+                        let local = max(0, (px - contentLeft) / view.scale)
+                        let silent = lane.mapping.runs.first { run in defer { runStart += run.duration.seconds }; return local < runStart + run.duration.seconds }?.silent ?? true
+                        let regionKey = enhancements.first { $0.0.contains(EditTime(local)) }?.1
+                        let processed = regionKey.flatMap { model.processedRegions[$0] }
+                        let filename = processed?.lastPathComponent ?? sourceName
+                        let waveKey = "\(lane.source):\(filename)"
+                        let enhancedWave = regionKey.flatMap { model.processedWaves[$0] }
+                        let displayed = enhancedWave ?? wave
+                        // A pending processed overview must not cache raw peaks under its key.
+                        let overviewKey = enhancedWave == nil ? originalKey : waveKey
+                        let peak = silent ? 0 : peak(source: overviewKey, wave: displayed, from: a, to: max(a, b))
+                        var envelope: (Float, Float) = (-peak, peak)
+                        if view.scale >= 100 && !silent {
+                            let tileIndex = Int(a / WaveformTile.seconds)
+                            if let detail = details["\(waveKey):\(tileIndex)"]?.envelope(from: a, to: max(a, b)) {
+                                envelope = detail
+                                if b >= Double(tileIndex + 1) * WaveformTile.seconds,
+                                   let next = details["\(waveKey):\(tileIndex + 1)"]?.envelope(from: Double(tileIndex + 1) * WaveformTile.seconds, to: b) { envelope = (min(detail.0, next.0), max(detail.1, next.1)) }
+                            }
+                        }
+                        if !silent, let censor = censors.first(where: { $0.start <= lane.contentInterval.start.seconds + local && lane.contentInterval.start.seconds + local < $0.end }) {
+                            let t = lane.contentInterval.start.seconds + local - censor.envelopeStart
+                            let level = censor.emitsTone ? Float(censor.settings.amplitude * censor.settings.envelopeValue(time: t, duration: censor.envelopeEnd - censor.envelopeStart)) : 0
+                            envelope = (-level, level)
+                        }
+                        let level = gainPreview?.gain(for:audio,at:lane.contentInterval.start.seconds+local) ?? Float(audio?.gain ?? 1)
+                        let fade = min(audio?.fadeIn?.gain(local) ?? 1, audio?.fadeOut?.gain(lane.contentInterval.duration.seconds - local) ?? 1)
+                        let gain = level * Float(fade)
+                        // Square-root amplitude keeps quiet consonants visible without
+                        // the old log display making nearly every peak full height.
+                        let top = max(0.35, CGFloat(sqrt(min(1, max(0, envelope.1 * gain)))) * half)
+                        let bottom = max(0.35, CGFloat(sqrt(min(1, max(0, -envelope.0 * gain)))) * half)
+                        context.move(to: CGPoint(x: px, y: center - top)); context.addLine(to: CGPoint(x: px, y: center + bottom))
+                    }
+                    context.strokePath()
+                    for region in audio?.censors ?? [] {
+                        context.setFillColor(UIColor.systemOrange.cgColor)
+                        context.fill(CGRect(x: x(lane.contentInterval.start.seconds + region.interval.start.seconds), y: card.maxY - 6, width: region.interval.duration.seconds * view.scale, height: 3))
+                    }
+                    for region in audio?.enhancements ?? [] {
+                        context.setFillColor(UIColor.systemPurple.cgColor)
+                        context.fill(CGRect(x: x(lane.contentInterval.start.seconds + region.interval.start.seconds), y: card.maxY - 3, width: region.interval.duration.seconds * view.scale, height: 3))
+                    }
+                } else if !lane.audio {
+                    let originals = model.thumbnails[lane.source] ?? []
+                    let aspect = format?.size ?? originals.first?.image.size ?? CGSize(width: 16, height: 9)
+                    let grid = FilmstripGrid(tileWidth: max(64, card.height * aspect.width / max(1, aspect.height)),
+                                             pointsPerSecond: view.scale, fps: filmFPS)
+                    let origin = origins[lane.id]?.seconds ?? lane.contentInterval.start.seconds
+                    let first = lane.interval.start.seconds, last = lane.interval.end.seconds
+                    var slot = grid.slot(at: max(first, start), origin: origin)
+                    let effectEdges = boundariesByClip[lane.id] ?? []
+                    var edge = effectEdges.prefixEnd { $0 <= max(first, slot) }.endIndex
+                    let editDuration = view.duration
+                    while slot < min(last, end) {
+                        let lo = max(first, slot), hi = min(last, slot + grid.step)
+                        defer { slot += grid.step }
+                        guard hi > lo else { continue }
+                        while edge < effectEdges.count && effectEdges[edge] <= lo { edge += 1 }
+                        let firstEdge = edge
+                        while edge < effectEdges.count && effectEdges[edge] < hi { edge += 1 }
+                        let boundaries = grid.boundaries(from: lo, to: hi, edges: effectEdges[firstEdge..<edge], pointsPerSecond: view.scale)
+                        for (a, b) in zip(boundaries, boundaries.dropFirst()) where a < b && b > start && a < end {
+                            let tile = x(a), next = x(b)
+                            let tileRect = CGRect(x: tile, y: card.minY, width: next - tile, height: card.height).intersection(bounds)
+                            guard full || tileRect.intersects(rect) else { continue }
+                            let time = grid.sample(start: a, end: b, center: boundaries.count > 2, duration: editDuration)
+                            let sample = plan.sample(lane: lane.id, at: time, generation: generation)
+                            tileRects[sample.key] = tileRects[sample.key]?.union(tileRect) ?? tileRect
+                            var image = filmCache.object(forKey: sample.key as NSString)
+                            if image == nil {
+                                if filmGenerator != nil && (failures[sample.key]?.retryAt ?? 0) <= Date.timeIntervalSinceReferenceDate {
+                                    neededFrames.append(Request(key: sample.key, time: time))
+                                }
+                                if let key = sample.captionPlaceholder { image = visibleCaptions[key] }
+                                // A persistently unreadable composed frame can still
+                                // show its own source thumbnail while retries continue.
+                                if image == nil && (sample.plain || (failures[sample.key]?.count ?? 0) >= 2) {
+                                    let source = sample.sourceTime ?? lane.mapping.source(at: time - lane.contentInterval.start) ?? 0
+                                    image = originals.last { $0.time <= source }?.image ?? originals.first?.image
+                                }
+                            }
+                            if let image {
+                                if let key = sample.captionPlaceholder {
+                                    if full { nextCaptions[key] = image } else { visibleCaptions[key] = image }
+                                }
+                                let ratio = max((next - tile) / image.size.width, card.height / image.size.height)
+                                let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+                                context.saveGState(); context.clip(to: CGRect(x: tile, y: card.minY, width: next - tile, height: card.height))
+                                image.draw(in: CGRect(x: (tile + next - size.width) / 2, y: card.midY - size.height / 2, width: size.width, height: size.height))
+                                context.restoreGState()
+                            }
+                        }
+                    }
+                }
+                for region in regions where !lane.audio && region.tool != .transition {
+                    context.setFillColor(UIColor(region.tool.tint).cgColor)
+                    context.fill(CGRect(x: x(region.range.lowerBound), y: card.maxY - 3, width: (region.range.upperBound - region.range.lowerBound) * view.scale, height: 3))
+                }
+                let linked = edges.memberCount > 1
                 let audio = model.edit.timeline.audio.first { $0.id == lane.id }
-                let censors = audio.map { model.edit.timeline.censorSpans(for: $0) } ?? []
-                let enhancements = audio?.enhancements.map { ($0.interval, TrackRenderer.audioKey(source: lane.source, effects: $0.effects)) } ?? []
-                let sourceName = model.sources.first { $0.id == lane.source }?.filename ?? ""
-                let originalKey = "\(lane.source):original"
-                let mappingDuration = lane.mapping.duration.seconds
-                // The clip badge overlays the wave; it does not reserve a label
-                // row. Use the full card symmetrically, with a small edge inset.
-                let half = max(1, (card.height - 6) / 2), center = card.midY
-                context.setStrokeColor(UIColor.systemMint.withAlphaComponent(audio?.muted == true ? 0.25 : 0.85).cgColor); context.setLineWidth(1)
-                let firstPixel = left + max(0, ceil(max(0, rect.minX - 1) - left))
-                for px in stride(from: firstPixel, to: min(bounds.width, right, rect.maxX + 1), by: 1) {
-                    let a = lane.mapping.source(at: EditTime(max(0, (px - contentLeft) / view.scale))) ?? 0
-                    let b = lane.mapping.source(at: EditTime(min(mappingDuration, (px - contentLeft + 1) / view.scale))) ?? a
-                    var runStart = 0.0
-                    let local = max(0, (px - contentLeft) / view.scale)
-                    let silent = lane.mapping.runs.first { run in defer { runStart += run.duration.seconds }; return local < runStart + run.duration.seconds }?.silent ?? true
-                    let regionKey = enhancements.first { $0.0.contains(EditTime(local)) }?.1
-                    let processed = regionKey.flatMap { model.processedRegions[$0] }
-                    let filename = processed?.lastPathComponent ?? sourceName
-                    let waveKey = "\(lane.source):\(filename)"
-                    let enhancedWave = regionKey.flatMap { model.processedWaves[$0] }
-                    let displayed = enhancedWave ?? wave
-                    // A pending processed overview must not cache raw peaks under its key.
-                    let overviewKey = enhancedWave == nil ? originalKey : waveKey
-                    let peak = silent ? 0 : peak(source: overviewKey, wave: displayed, from: a, to: max(a, b))
-                    var envelope: (Float, Float) = (-peak, peak)
-                    if view.scale >= 100 && !silent {
-                        let tileIndex = Int(a / WaveformTile.seconds)
-                        if let detail = details["\(waveKey):\(tileIndex)"]?.envelope(from: a, to: max(a, b)) {
-                            envelope = detail
-                            if b >= Double(tileIndex + 1) * WaveformTile.seconds,
-                               let next = details["\(waveKey):\(tileIndex + 1)"]?.envelope(from: Double(tileIndex + 1) * WaveformTile.seconds, to: b) { envelope = (min(detail.0, next.0), max(detail.1, next.1)) }
-                        }
+                let picture = audio.flatMap { sound in model.edit.timeline.video.first {
+                    $0.occurrenceID == sound.occurrenceID && $0.mapping.source(at: .zero) == sound.mapping.source(at: .zero)
+                } }
+                let displacement = audio.flatMap { sound in picture.map { (sound.start - $0.start).seconds } } ?? 0
+                let offsetLabel = lane.audio && !linked && abs(displacement) >= 0.01 ? String(format: " %+.2fs", displacement) : ""
+                let label = "\(lane.audio ? "♪" : "V")\(lane.number)" + offsetLabel
+                if card.width > 28 {
+                    let font = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+                    let size = (label as NSString).size(withAttributes: [.font: font])
+                    let badge = CGRect(x: max(4, card.minX + 3), y: lane.audio ? card.maxY - 20 : card.minY + 2, width: size.width + 6 + (linked ? 13 : 0), height: 18)
+                    context.setFillColor(UIColor.black.withAlphaComponent(lane.audio ? 0.6 : 0.72).cgColor)
+                    context.addPath(CGPath(roundedRect: badge, cornerWidth: 4, cornerHeight: 4, transform: nil)); context.fillPath()
+                    (label as NSString).draw(at: CGPoint(x: badge.minX + 3, y: badge.minY + 1), withAttributes: [.font: font, .foregroundColor: UIColor.white])
+                    if linked {
+                        UIImage(systemName:"link",withConfiguration:UIImage.SymbolConfiguration(pointSize:10,weight:.semibold))?
+                            .withTintColor(.white.withAlphaComponent(0.7),renderingMode:.alwaysOriginal)
+                            .draw(in:CGRect(x:badge.maxX-13,y:badge.midY-5,width:10,height:10))
                     }
-                    if !silent, let censor = censors.first(where: { $0.start <= lane.contentInterval.start.seconds + local && lane.contentInterval.start.seconds + local < $0.end }) {
-                        let t = lane.contentInterval.start.seconds + local - censor.envelopeStart
-                        let level = censor.emitsTone ? Float(censor.settings.amplitude * censor.settings.envelopeValue(time: t, duration: censor.envelopeEnd - censor.envelopeStart)) : 0
-                        envelope = (-level, level)
-                    }
-                    let level = gainPreview?.gain(for:audio,at:lane.contentInterval.start.seconds+local) ?? Float(audio?.gain ?? 1)
-                    let fade = min(audio?.fadeIn?.gain(local) ?? 1, audio?.fadeOut?.gain(lane.contentInterval.duration.seconds - local) ?? 1)
-                    let gain = level * Float(fade)
-                    // Square-root amplitude keeps quiet consonants visible without
-                    // the old log display making nearly every peak full height.
-                    let top = max(0.35, CGFloat(sqrt(min(1, max(0, envelope.1 * gain)))) * half)
-                    let bottom = max(0.35, CGFloat(sqrt(min(1, max(0, -envelope.0 * gain)))) * half)
-                    context.move(to: CGPoint(x: px, y: center - top)); context.addLine(to: CGPoint(x: px, y: center + bottom))
                 }
-                context.strokePath()
-                for region in audio?.censors ?? [] {
-                    context.setFillColor(UIColor.systemOrange.cgColor)
-                    context.fill(CGRect(x: x(lane.contentInterval.start.seconds + region.interval.start.seconds), y: card.maxY - 6, width: region.interval.duration.seconds * view.scale, height: 3))
+                context.restoreGState()
+                func strokeOutline(_ area: CGRect, leftOpen: Bool, rightOpen: Bool, verticalJoins: Bool,
+                                   color: UIColor, width: CGFloat) {
+                    var outline = area.insetBy(dx: width / 2, dy: width / 2)
+                    if leftOpen { outline.origin.x -= 3; outline.size.width += 3 }
+                    if rightOpen { outline.size.width += 3 }
+                    if verticalJoins && edges.joinsAbove { outline.origin.y -= 3; outline.size.height += 3 }
+                    if verticalJoins && edges.joinsBelow { outline.size.height += 3 }
+                    guard outline.width > 0, outline.height > 0 else { return }
+                    context.saveGState(); context.clip(to: area)
+                    context.setStrokeColor(color.cgColor); context.setLineWidth(width)
+                    context.addPath(UIBezierPath(roundedRect: outline, byRoundingCorners: corners, cornerRadii: CGSize(width: 4, height: 4)).cgPath)
+                    context.strokePath(); context.restoreGState()
                 }
-                for region in audio?.enhancements ?? [] {
-                    context.setFillColor(UIColor.systemPurple.cgColor)
-                    context.fill(CGRect(x: x(lane.contentInterval.start.seconds + region.interval.start.seconds), y: card.maxY - 3, width: region.interval.duration.seconds * view.scale, height: 3))
+                if edges.outlinedGroup {
+                    strokeOutline(card, leftOpen: edges.previous != nil, rightOpen: edges.next != nil, verticalJoins: true,
+                                  color: UIColor(white: 0.90, alpha: 0.52), width: 1)
                 }
-            } else if !lane.audio {
-                let originals = model.thumbnails[lane.source] ?? []
-                let aspect = format?.size ?? originals.first?.image.size ?? CGSize(width: 16, height: 9)
-                let grid = FilmstripGrid(tileWidth: max(64, card.height * aspect.width / max(1, aspect.height)),
-                                         pointsPerSecond: view.scale, fps: filmFPS)
-                let origin = origins[lane.id]?.seconds ?? lane.contentInterval.start.seconds
-                let first = lane.interval.start.seconds, last = lane.interval.end.seconds
-                var slot = grid.slot(at: max(first, start), origin: origin)
-                let effectEdges = boundariesByClip[lane.id] ?? []
-                var edge = effectEdges.prefixEnd { $0 <= max(first, slot) }.endIndex
-                let editDuration = view.duration
-                while slot < min(last, end) {
-                    let lo = max(first, slot), hi = min(last, slot + grid.step)
-                    defer { slot += grid.step }
-                    guard hi > lo else { continue }
-                    while edge < effectEdges.count && effectEdges[edge] <= lo { edge += 1 }
-                    let firstEdge = edge
-                    while edge < effectEdges.count && effectEdges[edge] < hi { edge += 1 }
-                    let boundaries = grid.boundaries(from: lo, to: hi, edges: effectEdges[firstEdge..<edge], pointsPerSecond: view.scale)
-                    for (a, b) in zip(boundaries, boundaries.dropFirst()) where a < b && b > start && a < end {
-                        let tile = x(a), next = x(b)
-                        let tileRect = CGRect(x: tile, y: card.minY, width: next - tile, height: card.height).intersection(bounds)
-                        guard full || tileRect.intersects(rect) else { continue }
-                        let time = grid.sample(start: a, end: b, center: boundaries.count > 2, duration: editDuration)
-                        let sample = plan.sample(lane: lane.id, at: time, generation: generation)
-                        tileRects[sample.key] = tileRects[sample.key]?.union(tileRect) ?? tileRect
-                        var image = filmCache.object(forKey: sample.key as NSString)
-                        if image == nil {
-                            if filmGenerator != nil && (failures[sample.key]?.retryAt ?? 0) <= Date.timeIntervalSinceReferenceDate {
-                                neededFrames.append(Request(key: sample.key, time: time))
-                            }
-                            if let key = sample.captionPlaceholder { image = visibleCaptions[key] }
-                            // A persistently unreadable composed frame can still
-                            // show its own source thumbnail while retries continue.
-                            if image == nil && (sample.plain || (failures[sample.key]?.count ?? 0) >= 2) {
-                                let source = sample.sourceTime ?? lane.mapping.source(at: time - lane.contentInterval.start) ?? 0
-                                image = originals.last { $0.time <= source }?.image ?? originals.first?.image
+                if selected.contains(lane.id) {
+                    let groupSelected = fullySelectedMembers.contains(lane.id)
+                    let leftOpen = edges.previous.map(selected.contains) ?? false
+                    let rightOpen = edges.next.map(selected.contains) ?? false
+                    if let range = model.selection {
+                        // Highlight only the source/time intersection that an edit
+                        // will affect. Other tracks and the rest of a clip stay plain.
+                        let from = max(lane.interval.start.seconds, range.lowerBound)
+                        let to = min(lane.interval.end.seconds, range.upperBound)
+                        if to > from {
+                            let part = card.intersection(CGRect(x: x(from), y: card.minY, width: (to - from) * view.scale, height: card.height))
+                            if !part.isNull && part.width > 0 {
+                                context.saveGState()
+                                context.addPath(path); context.clip()
+                                context.setFillColor(UIColor.systemYellow.withAlphaComponent(0.16).cgColor); context.fill(part)
+                                strokeOutline(part, leftOpen: leftOpen && range.lowerBound < lane.interval.start.seconds,
+                                              rightOpen: rightOpen && range.upperBound > lane.interval.end.seconds,
+                                              verticalJoins: groupSelected, color: .systemYellow, width: 2)
+                                context.restoreGState()
                             }
                         }
-                        if let image {
-                            if let key = sample.captionPlaceholder {
-                                if full { nextCaptions[key] = image } else { visibleCaptions[key] = image }
+                    } else {
+                        strokeOutline(card, leftOpen: leftOpen, rightOpen: rightOpen, verticalJoins: groupSelected,
+                                      color: .systemYellow, width: 2)
+                        if !model.moving && model.selected.video.count <= 1 && model.selected.audio.count <= 1 && right - left >= 44 {
+                            context.setFillColor(UIColor.systemYellow.cgColor)
+                            for edge in [lane.trimsLeft ? left + 3 : nil, lane.trimsRight ? right - 6 : nil].compactMap({ $0 }) {
+                                context.fill(CGRect(x: edge, y: card.midY - 10, width: 5, height: 24))
                             }
-                            let ratio = max((next - tile) / image.size.width, card.height / image.size.height)
-                            let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
-                            context.saveGState(); context.clip(to: CGRect(x: tile, y: card.minY, width: next - tile, height: card.height))
-                            image.draw(in: CGRect(x: (tile + next - size.width) / 2, y: card.midY - size.height / 2, width: size.width, height: size.height))
-                            context.restoreGState()
                         }
                     }
                 }
-            }
-            for region in regions where !lane.audio && region.tool != .transition {
-                context.setFillColor(UIColor(region.tool.tint).cgColor)
-                context.fill(CGRect(x: x(region.range.lowerBound), y: card.maxY - 3, width: (region.range.upperBound - region.range.lowerBound) * view.scale, height: 3))
-            }
-            let linked = edges.memberCount > 1
-            let audio = model.edit.timeline.audio.first { $0.id == lane.id }
-            let picture = audio.flatMap { sound in model.edit.timeline.video.first {
-                $0.occurrenceID == sound.occurrenceID && $0.mapping.source(at: .zero) == sound.mapping.source(at: .zero)
-            } }
-            let displacement = audio.flatMap { sound in picture.map { (sound.start - $0.start).seconds } } ?? 0
-            let offsetLabel = lane.audio && !linked && abs(displacement) >= 0.01 ? String(format: " %+.2fs", displacement) : ""
-            let label = "\(lane.audio ? "♪" : "V")\(lane.number)" + offsetLabel
-            if card.width > 28 {
-                let font = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
-                let size = (label as NSString).size(withAttributes: [.font: font])
-                let badge = CGRect(x: max(4, card.minX + 3), y: lane.audio ? card.maxY - 20 : card.minY + 2, width: size.width + 6 + (linked ? 13 : 0), height: 18)
-                context.setFillColor(UIColor.black.withAlphaComponent(lane.audio ? 0.6 : 0.72).cgColor)
-                context.addPath(CGPath(roundedRect: badge, cornerWidth: 4, cornerHeight: 4, transform: nil)); context.fillPath()
-                (label as NSString).draw(at: CGPoint(x: badge.minX + 3, y: badge.minY + 1), withAttributes: [.font: font, .foregroundColor: UIColor.white])
-                if linked {
-                    UIImage(systemName:"link",withConfiguration:UIImage.SymbolConfiguration(pointSize:10,weight:.semibold))?
-                        .withTintColor(.white.withAlphaComponent(0.7),renderingMode:.alwaysOriginal)
-                        .draw(in:CGRect(x:badge.maxX-13,y:badge.midY-5,width:10,height:10))
-                }
-            }
-            context.restoreGState()
-            func strokeOutline(_ area: CGRect, leftOpen: Bool, rightOpen: Bool, verticalJoins: Bool,
-                               color: UIColor, width: CGFloat) {
-                var outline = area.insetBy(dx: width / 2, dy: width / 2)
-                if leftOpen { outline.origin.x -= 3; outline.size.width += 3 }
-                if rightOpen { outline.size.width += 3 }
-                if verticalJoins && edges.joinsAbove { outline.origin.y -= 3; outline.size.height += 3 }
-                if verticalJoins && edges.joinsBelow { outline.size.height += 3 }
-                guard outline.width > 0, outline.height > 0 else { return }
-                context.saveGState(); context.clip(to: area)
-                context.setStrokeColor(color.cgColor); context.setLineWidth(width)
-                context.addPath(UIBezierPath(roundedRect: outline, byRoundingCorners: corners, cornerRadii: CGSize(width: 4, height: 4)).cgPath)
-                context.strokePath(); context.restoreGState()
-            }
-            if edges.outlinedGroup {
-                strokeOutline(card, leftOpen: edges.previous != nil, rightOpen: edges.next != nil, verticalJoins: true,
-                              color: UIColor(white: 0.90, alpha: 0.52), width: 1)
-            }
-            if selected.contains(lane.id) {
-                let groupSelected = fullySelectedMembers.contains(lane.id)
-                let leftOpen = edges.previous.map(selected.contains) ?? false
-                let rightOpen = edges.next.map(selected.contains) ?? false
-                if let range = model.selection {
-                    // Highlight only the source/time intersection that an edit
-                    // will affect. Other tracks and the rest of a clip stay plain.
-                    let from = max(lane.interval.start.seconds, range.lowerBound)
-                    let to = min(lane.interval.end.seconds, range.upperBound)
-                    if to > from {
-                        let part = card.intersection(CGRect(x: x(from), y: card.minY, width: (to - from) * view.scale, height: card.height))
-                        if !part.isNull && part.width > 0 {
-                            context.saveGState()
-                            context.addPath(path); context.clip()
-                            context.setFillColor(UIColor.systemYellow.withAlphaComponent(0.16).cgColor); context.fill(part)
-                            strokeOutline(part, leftOpen: leftOpen && range.lowerBound < lane.interval.start.seconds,
-                                          rightOpen: rightOpen && range.upperBound > lane.interval.end.seconds,
-                                          verticalJoins: groupSelected, color: .systemYellow, width: 2)
-                            context.restoreGState()
+                if edges.previous != nil, left >= 0, left <= bounds.width {
+                    let seam = CGMutablePath()
+                    seam.move(to: CGPoint(x: left, y: card.minY + 1))
+                    // Keep the cut readable even over white footage or a dense waveform.
+                    if min(lane.interval.duration.seconds, edges.previousDuration.seconds) * view.scale >= 14 {
+                        let middle = card.midY
+                        for (dx, dy) in [(0, -7), (-3, -3), (3, 2), (0, 6)] {
+                            seam.addLine(to: CGPoint(x: left + CGFloat(dx), y: middle + CGFloat(dy)))
                         }
                     }
-                } else {
-                    strokeOutline(card, leftOpen: leftOpen, rightOpen: rightOpen, verticalJoins: groupSelected,
-                                  color: .systemYellow, width: 2)
-                    if !model.moving && model.selected.video.count <= 1 && model.selected.audio.count <= 1 && right - left >= 44 {
-                        context.setFillColor(UIColor.systemYellow.cgColor)
-                        for edge in [lane.trimsLeft ? left + 3 : nil, lane.trimsRight ? right - 6 : nil].compactMap({ $0 }) {
-                            context.fill(CGRect(x: edge, y: card.midY - 10, width: 5, height: 24))
-                        }
-                    }
+                    seam.addLine(to: CGPoint(x: left, y: card.maxY - 1))
+                    seams.append(seam)
+                }
+                if let drag, drag.0 == lane.id, let isLeft = drag.1 {
+                    let removed = min(max(0, lane.interval.duration.seconds - TimelineEditing.frame), isLeft ? drag.2 : -drag.2)
+                    let edge = isLeft ? lane.interval.start.seconds + removed : lane.interval.end.seconds - removed
+                    context.setStrokeColor(UIColor.systemYellow.cgColor); context.setLineWidth(3)
+                    context.move(to: CGPoint(x: x(edge), y: card.minY)); context.addLine(to: CGPoint(x: x(edge), y: card.maxY)); context.strokePath()
+                    let title = removed > 0 ? "Trim " + editorTime(removed) : (isLeft ? "Trim start" : "Trim end")
+                    let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold), .foregroundColor: UIColor.black]
+                    let size = (title as NSString).size(withAttributes: attributes)
+                    let badge = CGRect(x: min(max(2, x(edge) - size.width / 2 - 6), bounds.width - size.width - 14),
+                                       y: card.minY + 2, width: size.width + 12, height: size.height + 4)
+                    UIColor.systemYellow.setFill()
+                    UIBezierPath(roundedRect: badge, cornerRadius: 5).fill()
+                    (title as NSString).draw(at: CGPoint(x: badge.minX + 6, y: badge.minY + 2), withAttributes: attributes)
                 }
             }
-            if edges.previous != nil, left >= 0, left <= bounds.width {
+            for bridge in links.bridges {
+                let groupLeft = x(bridge.interval.start.seconds) + 2
+                let left = max(0, groupLeft)
+                let right = min(bounds.width, x(bridge.interval.end.seconds) - 2)
+                guard right - left >= 2 else { continue }
+                let y = timelineRulerHeight + layout.top(bridge.upperRow + 1) - offset.y
+                context.setFillColor(UIColor(white: 0.12, alpha: 1).cgColor)
+                context.fill(CGRect(x: left, y: y, width: right - left, height: 2))
                 let seam = CGMutablePath()
-                seam.move(to: CGPoint(x: left, y: card.minY + 1))
-                // Keep the cut readable even over white footage or a dense waveform.
-                if min(lane.interval.duration.seconds, edges.previousDuration.seconds) * view.scale >= 14 {
-                    let middle = card.midY
-                    for (dx, dy) in [(0, -7), (-3, -3), (3, 2), (0, 6)] {
-                        seam.addLine(to: CGPoint(x: left + CGFloat(dx), y: middle + CGFloat(dy)))
+                seam.move(to: CGPoint(x: left, y: y))
+                if groupLeft >= -7, right - groupLeft >= 28 {
+                    // A little stitch connects picture and sound without covering the waveform.
+                    for (dx, dy) in [(7, 0), (10, -2), (14, 2), (17, 0)] {
+                        seam.addLine(to: CGPoint(x: groupLeft + CGFloat(dx), y: y + CGFloat(dy)))
                     }
                 }
-                seam.addLine(to: CGPoint(x: left, y: card.maxY - 1))
+                seam.addLine(to: CGPoint(x: right, y: y))
                 seams.append(seam)
             }
-            if let drag, drag.0 == lane.id, let isLeft = drag.1 {
-                let removed = min(max(0, lane.interval.duration.seconds - TimelineEditing.frame), isLeft ? drag.2 : -drag.2)
-                let edge = isLeft ? lane.interval.start.seconds + removed : lane.interval.end.seconds - removed
-                context.setStrokeColor(UIColor.systemYellow.cgColor); context.setLineWidth(3)
-                context.move(to: CGPoint(x: x(edge), y: card.minY)); context.addLine(to: CGPoint(x: x(edge), y: card.maxY)); context.strokePath()
-                let title = removed > 0 ? "Trim " + editorTime(removed) : (isLeft ? "Trim start" : "Trim end")
-                let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold), .foregroundColor: UIColor.black]
-                let size = (title as NSString).size(withAttributes: attributes)
-                let badge = CGRect(x: min(max(2, x(edge) - size.width / 2 - 6), bounds.width - size.width - 14),
-                                   y: card.minY + 2, width: size.width + 12, height: size.height + 4)
-                UIColor.systemYellow.setFill()
-                UIBezierPath(roundedRect: badge, cornerRadius: 5).fill()
-                (title as NSString).draw(at: CGPoint(x: badge.minX + 6, y: badge.minY + 2), withAttributes: attributes)
+            context.saveGState()
+            context.setLineJoin(.round)
+            for (width, color) in [(CGFloat(2.8), UIColor.black.withAlphaComponent(0.75)),
+                                    (1.1, UIColor(white: 0.89, alpha: 0.9))] {
+                context.setStrokeColor(color.cgColor); context.setLineWidth(width)
+                for seam in seams { context.addPath(seam) }; context.strokePath()
             }
+            context.restoreGState()
         }
-        for bridge in links.bridges {
-            let groupLeft = x(bridge.interval.start.seconds) + 2
-            let left = max(0, groupLeft)
-            let right = min(bounds.width, x(bridge.interval.end.seconds) - 2)
-            guard right - left >= 2 else { continue }
-            let y = timelineRulerHeight + layout.top(bridge.upperRow + 1) - offset.y
-            context.setFillColor(UIColor(white: 0.12, alpha: 1).cgColor)
-            context.fill(CGRect(x: left, y: y, width: right - left, height: 2))
-            let seam = CGMutablePath()
-            seam.move(to: CGPoint(x: left, y: y))
-            if groupLeft >= -7, right - groupLeft >= 28 {
-                // A little stitch connects picture and sound without covering the waveform.
-                for (dx, dy) in [(7, 0), (10, -2), (14, 2), (17, 0)] {
-                    seam.addLine(to: CGPoint(x: groupLeft + CGFloat(dx), y: y + CGFloat(dy)))
-                }
-            }
-            seam.addLine(to: CGPoint(x: right, y: y))
-            seams.append(seam)
+        for section in display.visible(from: start, to: end) {
+            let a = max(start, section.interval.start.seconds), b = min(end, section.interval.end.seconds)
+            guard b > a else { continue }
+            context.saveGState()
+            context.clip(to: CGRect(x: x(a), y: timelineRulerHeight, width: x(b) - x(a), height: bounds.height))
+            drawSection(section, from: a, to: b)
+            context.restoreGState()
         }
-        context.saveGState()
-        context.setLineJoin(.round)
-        for (width, color) in [(CGFloat(2.8), UIColor.black.withAlphaComponent(0.75)),
-                                (1.1, UIColor(white: 0.89, alpha: 0.9))] {
-            context.setStrokeColor(color.cgColor); context.setLineWidth(width)
-            for seam in seams { context.addPath(seam) }; context.strokePath()
-        }
-        context.restoreGState()
         for marker in markers {
             let active = abs(model.playhead - marker.join.time) < 0.0001
             context.setFillColor(UIColor.systemOrange.withAlphaComponent(0.85).cgColor)
@@ -1742,7 +1920,8 @@ private final class TimelineDrawing: UIView {
                 context.addLine(to: CGPoint(x: c.x + side * 7, y: c.y + 5)); context.closePath(); context.fillPath()
             }
         }
-        if let base = model.moveLayout {
+        if let base = model.moveLayout, let section = display.sections.first {
+            let lanes = section.lanes, layout = section.geometry
             context.setStrokeColor(UIColor.white.withAlphaComponent(0.45).cgColor); context.setLineWidth(1); context.setLineDash(phase: 0, lengths: [4, 3])
             let currentRows = Dictionary(uniqueKeysWithValues: lanes.map { ($0.id, $0.row) })
             for lane in timelineLanes(base) where selected.contains(lane.id) {
@@ -1760,7 +1939,7 @@ private final class TimelineDrawing: UIView {
             context.setStrokeColor(UIColor.systemYellow.withAlphaComponent(0.5).cgColor); context.setLineWidth(1)
             context.setLineDash(phase: 0, lengths: [2, 3])
             for time in Set([selection.lowerBound, selection.upperBound]) {
-                context.move(to: CGPoint(x: x(time), y: timelineRulerHeight)); context.addLine(to: CGPoint(x: x(time), y: trackBottom))
+                context.move(to: CGPoint(x: x(time), y: timelineRulerHeight)); context.addLine(to: CGPoint(x: x(time), y: bottom(at: time)))
             }
             context.strokePath(); context.setLineDash(phase: 0, lengths: [])
         }
@@ -1768,7 +1947,7 @@ private final class TimelineDrawing: UIView {
         if let time = model.snapTime {
             context.setStrokeColor(UIColor.systemCyan.cgColor); context.setLineWidth(1.5)
             context.setLineDash(phase: 0, lengths: [3, 3]); context.move(to: CGPoint(x: x(time), y: 0))
-            context.addLine(to: CGPoint(x: x(time), y: trackBottom)); context.strokePath(); context.setLineDash(phase: 0, lengths: [])
+            context.addLine(to: CGPoint(x: x(time), y: bottom(at: time))); context.strokePath(); context.setLineDash(phase: 0, lengths: [])
             context.setFillColor(UIColor.systemCyan.cgColor); context.fillEllipse(in: CGRect(x: x(time) - 3, y: 1, width: 6, height: 6))
         }
         #if targetEnvironment(macCatalyst)
@@ -1812,7 +1991,7 @@ private final class TimelineDrawing: UIView {
             if cluster.count > 1 { ("\(cluster.count)" as NSString).draw(at: CGPoint(x: px + 4, y: timelineRulerHeight - 12), withAttributes: [.font: UIFont.systemFont(ofSize: 9, weight: .bold), .foregroundColor: UIColor.systemOrange]) }
         }
         context.setStrokeColor(UIColor.white.cgColor); context.setLineWidth(1.5)
-        context.move(to: CGPoint(x: x(model.playhead), y: 0)); context.addLine(to: CGPoint(x: x(model.playhead), y: trackBottom)); context.strokePath()
+        context.move(to: CGPoint(x: x(model.playhead), y: 0)); context.addLine(to: CGPoint(x: x(model.playhead), y: bottom(at: model.playhead))); context.strokePath()
         for marker in boundaryMarkers {
             let color = UIColor.systemCyan
             context.saveGState()
@@ -1820,7 +1999,7 @@ private final class TimelineDrawing: UIView {
             context.setLineDash(phase: 0, lengths: [4, 3])
             for time in marker.times {
                 let edge = x(time.seconds)
-                context.move(to: CGPoint(x: edge, y: timelineRulerHeight - 2)); context.addLine(to: CGPoint(x: edge, y: trackBottom))
+                context.move(to: CGPoint(x: edge, y: timelineRulerHeight - 2)); context.addLine(to: CGPoint(x: edge, y: bottom(at: time.seconds)))
             }
             context.strokePath(); context.setFillColor(color.cgColor)
             let center = marker.center
