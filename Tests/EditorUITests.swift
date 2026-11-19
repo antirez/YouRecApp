@@ -9201,6 +9201,33 @@ final class EditorUITests: XCTestCase {
         app.buttons["effect.text"].firstMatch.tap()
         XCTAssertTrue(app.buttons["tool.remove"].waitForExistence(timeout: 10)); app.buttons["tool.cancel"].tap()
     }
+    func testSpeedEndpointsAndIndependentSound() throws {
+        let app = animationFixture([])
+        openTool("speed", in: app)
+        app.buttons["10×"].tap()
+        XCTAssertEqual(app.staticTexts["tool.speed.percent"].label, "1000%")
+        waitForTool(app); app.buttons["tool.apply"].tap()
+        XCTAssertEqual(app.staticTexts["editor.duration"].label, "0:01.80")
+        app.buttons["Undo"].tap()
+        let audio = app.buttons["timeline.audio.1"]
+        audio.tap(); app.buttons["Unlink"].tap(); app.buttons["editor.clearSelection"].tap()
+        audio.tap()
+        openTool("speed", in: app)
+        app.sliders["tool.speed.slider"].adjust(toNormalizedSliderPosition: 0.75)
+        app.buttons["tool.speed.preset.5"].tap()
+        app.buttons["Increment"].tap()
+        XCTAssertEqual(app.staticTexts["tool.speed.percent"].label, "6%")
+        app.buttons["Decrement"].tap()
+        XCTAssertEqual(app.staticTexts["tool.speed.percent"].label, "5%")
+        waitForTool(app); app.buttons["tool.apply"].tap()
+        XCTAssertEqual(app.staticTexts["editor.duration"].label, "6:00.00")
+        if app.buttons["editor.clearSelection"].exists { app.buttons["editor.clearSelection"].tap() }
+        app.buttons["effect.speed"].tap()
+        waitForTool(app)
+        XCTAssertEqual(app.staticTexts["tool.speed.percent"].label, "5%")
+        app.buttons["tool.remove"].tap()
+        XCTAssertEqual(app.staticTexts["editor.duration"].label, "0:18.00")
+    }
     func testToolsSpeedColorPausesAndLandscape() throws {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launchArguments = ["--editor-preview", "--reset-ui-fixture"]; app.launch()

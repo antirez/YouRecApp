@@ -144,7 +144,7 @@ Implemented:
   default, saved with grades, and shared by preview and export. LUT assets travel with
   project archives and Undo/Redo. Editable pause cuts
   have silence threshold, minimum duration, independent padding and remembered
-  keep/cut choices. Speed ranges from 0.25× to 4× with audio pitch preserved.
+  keep/cut choices. Speed adjusts linked clips or independent audio and video from 5% to 1000% while preserving audio pitch.
   Shared effects survive splitting and are edited together; source-anchored text
   follows timing changes. Preview and export share one visual pipeline.
 - Effect inspectors have a reachable **?** beside the title for practical help

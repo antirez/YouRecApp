@@ -353,6 +353,81 @@ private func coverSamplingTests() throws {
     try require(empty.picks(replacing: []).isEmpty, "A gap has no cover candidates")
 }
 
+func speedRangeTests(root: URL) async throws {
+    var project = Project(title: "Speed")
+    project.append(SourceMedia(filename: "source.mp4", duration: 4))
+    let base = project.edit
+    let voice = base.timeline.audio[0].id
+    var detached = base
+    detached.timeline.unlink(base.timeline.entireSelection())
+    let part = detached.timeline.scoped(TimelineSelection(audio: [voice], range: EditInterval(1...3)))
+    var edit = detached
+    edit.timeline = part.timeline
+    let setting = SpeedSettings(rate: 0.05)
+    edit.timeline.setSpeed(setting, selection: part.selection)
+    let middle = edit.timeline.audio.first { part.selection.audio.contains($0.id) }!
+    try require(edit.timeline.video == base.timeline.video && middle.interval == EditInterval(1...41)
+                && edit.timeline.audio.last?.interval == EditInterval(41...42), "Only the selected sound slows; its tail stays attached")
+    let region = edit.toolRegions.first { $0.effectID == setting.id }!
+    let request = edit.request(for: region, openingBadge: true)
+    try require(request.targets?.audio == [middle.id] && request.targets?.video == [], "Audio speed badge reopens the sound")
+    let restored = edit.removingTool(request)
+    try require(restored.timeline.audio.map(\.interval) == part.timeline.audio.map(\.interval)
+                && restored.duration == 4 && restored.toolRegions.allSatisfy { $0.tool != .speed }, "Remove restores the original sound timing")
+
+    var pictureOnly = detached
+    let picture = pictureOnly.timeline.video[0].id
+    let pictureRange = pictureOnly.timeline.scoped(TimelineSelection(video: [picture], range: EditInterval(1...3)))
+    pictureOnly.timeline = pictureRange.timeline
+    pictureOnly.timeline.setSpeed(SpeedSettings(rate: 10), selection: pictureRange.selection)
+    try require(pictureOnly.timeline.video.map(\.interval) == [EditInterval(0...1), EditInterval(1...1.2), EditInterval(1.2...2.2)]
+                && pictureOnly.timeline.audio == detached.timeline.audio, "A picture-only range retimes without moving independent sound")
+
+    // Imported sound also works in an otherwise empty project.
+    var soundtrack = Project(title: "Audio only")
+    let source = SourceMedia(filename: "voice.caf", duration: 4, audioOnly: true)
+    soundtrack.sources = [source]
+    var soundEdit = soundtrack.edit
+    _ = soundEdit.timeline.insertAudio(source, at: .zero)
+    soundEdit.timeline.setSpeed(SpeedSettings(rate: 0.73), selection: soundEdit.timeline.entireSelection())
+    soundtrack.commit(soundEdit); try soundtrack.validate()
+    try require(soundtrack.edit.timeline.video.isEmpty && abs(soundtrack.edit.duration - 4/0.73) < 0.00001
+                && soundtrack.schemaVersion >= 17, "An imported, independent audio item accepts exact percentage speeds")
+    for rate in [0.05, 10.0] {
+        for audioOnly in [false, true] {
+            // Use a four-second, 1 kHz source for both native and multitrack delivery.
+            var state = audioOnly ? detached : base
+            let selection = audioOnly ? TimelineSelection(audio: [voice]) : state.timeline.entireSelection()
+            state.timeline.setSpeed(SpeedSettings(rate: rate), selection: selection)
+            var candidate = project; candidate.commit(state)
+            var saved = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(candidate))
+            try saved.validate()
+            try require(abs(saved.edit.timeline.audio[0].end.seconds - 4/rate) < 0.0001
+                        && abs(saved.edit.timeline.video[0].end.seconds - (audioOnly ? 4 : 4/rate)) < 0.0001,
+                        "Both track clocks survive saving")
+            saved.undo(); saved.redo(); try require(saved.edit == state, "Undo and redo retain exact retimed tracks")
+            let stem = "speed-\(rate)-\(audioOnly)"
+            let output = root.appendingPathComponent(stem + ".mp4")
+            _ = try await MediaRenderer.render(project: saved, folder: root, destination: output) { _ in }
+            let movie = AVURLAsset(url: output), duration = try await movie.load(.duration).seconds
+            try require(abs(duration - state.duration) < 0.04, "Export matches the retimed project duration")
+            let pcm = root.appendingPathComponent(stem + ".caf")
+            _ = try await MediaRenderer.processedAudio(asset: movie, duration: duration, effects: [], outputURL: pcm) { _ in }
+            let file = try AVAudioFile(forReading: pcm, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let hz = file.processingFormat.sampleRate
+            file.framePosition = AVAudioFramePosition((4/rate) * 0.45 * hz)
+            let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(0.1 * hz))!
+            try file.read(into: buffer)
+            guard buffer.frameLength > 1 else { throw ProjectError.invalidMedia }
+            let samples = buffer.floatChannelData![0]
+            let crossings = (1..<Int(buffer.frameLength)).filter { samples[$0-1] <= 0 && samples[$0] > 0 }.count
+            let frequency = Double(crossings) * hz / Double(buffer.frameLength)
+            try require(abs(frequency - 1000) <= 20, "Exported 1 kHz tone at \(rate)×, audioOnly=\(audioOnly): \(frequency) Hz")
+            print("PASS: \(stem), \(duration)s movie, \(frequency) Hz")
+        }
+    }
+}
+
 func videoToolsTests(root: URL) async throws {
     try coverSamplingTests()
     try await timelineEffectRangeTests(root: root)

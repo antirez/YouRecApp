@@ -106,6 +106,7 @@ struct CoreTests {
             }
             return
         }
+        if CommandLine.arguments.contains("--speed-only") { try await speedRangeTests(root: root); return }
         if CommandLine.arguments.contains("--video-tools-only") { try await videoToolsTests(root: root); return }
         if CommandLine.arguments.contains("--effects-only") { try await videoEffectIntegrationTests(root: root); return }
         if CommandLine.arguments.contains("--history-only") { return }

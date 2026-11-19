@@ -20,7 +20,6 @@ extension TimelineClip {
             [.undercranking,.stepPrinting].contains(effect.kind) ? result * effect.number("speed",at:time) : result
         }
     }
-    var sequenceRate: Double { sequenceRate(at:start) }
     var mutesSourceAudio: Bool { mutesSourceAudio(at: start) }
     func mutesSourceAudio(at time: Double) -> Bool {
         if frozenFrame != nil,videoEffects?.first(where:{$0.kind == .freezeFrame})?.choice("audio",at:time)=="Cut" { return true }
@@ -49,12 +48,12 @@ extension TimelineClip {
         var result:[EffectPlaybackSpan]=[]
         func add(_ a:Double,_ b:Double,_ depth:Int=0) {
             guard kept.contains(where:{$0.start<b && $0.end>a}) else { return }
-            let r0=min(6,max(0.125,(speed?.rate ?? 1)*sequenceRate(at:a+0.0000001)))
-            let r1=min(6,max(0.125,(speed?.rate ?? 1)*sequenceRate(at:b-0.0000001)))
+            let r0=rate(at: a+0.0000001)
+            let r1=rate(at: b-0.0000001)
             if depth < 12 && b-a > 1.0/30 && abs(log(r1/r0)) > 0.01 {
                 let middle=(a+b)/2;add(a,middle,depth+1);add(middle,b,depth+1)
             } else {
-                let value=min(6,max(0.125,(speed?.rate ?? 1)*sequenceRate(at:(a+b)/2)))
+                let value=rate(at: (a+b)/2)
                 for interval in kept where interval.start<b && interval.end>a {
                     result.append(EffectPlaybackSpan(start:max(a,interval.start),end:min(b,interval.end),rate:value))
                 }

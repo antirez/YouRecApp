@@ -895,9 +895,9 @@ struct EditorView: View {
         guard selection != nil || !selectedItems.isEmpty else { selectionEffectRegions = []; return }
         let scope = selectedTargets(project)
         var seen = Set<String>()
+        let selected = scope.ids
         selectionEffectRegions = timelineRegions.filter { region in
-            let owners = region.tool.isAudioRange || region.tool == .volume ? scope.audio : scope.video
-            return owners.contains(region.clipID) && (scope.range.map { $0.intersection(EditInterval(region.range)) != nil } ?? true)
+            selected.contains(region.clipID) && (scope.range.map { $0.intersection(EditInterval(region.range)) != nil } ?? true)
                 && seen.insert(region.tool.rawValue + region.effectID.uuidString).inserted
         }
     }

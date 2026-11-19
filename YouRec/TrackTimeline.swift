@@ -175,6 +175,7 @@ struct AudioTimelineItem: Codable, Equatable, Identifiable {
     /// Explicitly authored across pieces, including pieces split from the same take.
     var spanningEffects: Set<UUID>?
     var followsVideo: UUID?
+    var speed: SpeedSettings? // Independent sound; linked sound inherits the picture’s recipe.
     var volumeDB = 0.0
     var muted = false
     var fadeIn: AudioEdgeFade?
@@ -196,6 +197,47 @@ struct AudioTimelineItem: Codable, Equatable, Identifiable {
         let length = min(mapping.duration, max(.zero, EditTime(seconds))).seconds
         let fade = length > 0 ? AudioEdgeFade(seconds: length) : nil
         if edge == .fadeIn { fadeIn = fade } else { fadeOut = fade }
+    }
+    var independentRate: Double {
+        if let speed { return speed.rate }
+        // Detached sound from older projects can already carry a constant rate
+        // in its playback map, without an explicit Speed recipe.
+        let moving = mapping.runs.filter { !$0.isHold }
+        guard let first = moving.first else { return 1 }
+        let rate = (((first.sourceEnd - first.sourceStart) / first.duration.seconds) * 100).rounded() / 100
+        guard SpeedSettings.rates.contains(rate), moving.allSatisfy({
+            abs(($0.sourceEnd - $0.sourceStart) / rate - $0.duration.seconds) <= 0.00002
+        }) else { return 1 }
+        return rate
+    }
+
+    mutating func setIndependentSpeed(_ value: SpeedSettings?) {
+        let factor = independentRate / (value?.rate ?? 1)
+        guard abs(factor - 1) > 0.0000001 else { speed = value; return }
+        let oldDuration = mapping.duration
+        var elapsed = 0.0, previous = EditTime.zero
+        for i in mapping.runs.indices {
+            elapsed += mapping.runs[i].duration.seconds * factor
+            let boundary = max(previous + EditTime(ticks: 1), EditTime(elapsed))
+            mapping.runs[i].duration = boundary - previous
+            previous = boundary
+        }
+        func scaled(_ time: EditTime) -> EditTime {
+            time == oldDuration ? previous : EditTime(time.seconds * factor)
+        }
+        func scaled(_ part: EditInterval) -> EditInterval { EditInterval(scaled(part.start), scaled(part.end)) }
+        enhancements = enhancements.compactMap { region in
+            var copy = region; copy.interval = scaled(region.interval)
+            return copy.interval.isEmpty ? nil : copy
+        }
+        censors = censors.compactMap { region in
+            var copy = region; copy.interval = scaled(region.interval)
+            copy.phaseOrigin = scaled(region.phaseOrigin); copy.envelopeInterval = region.envelopeInterval.map(scaled)
+            return copy.interval.isEmpty ? nil : copy
+        }
+        fadeIn = fadeIn?.fitted(from: oldDuration, to: previous)
+        fadeOut = fadeOut?.fitted(from: oldDuration, to: previous)
+        speed = value
     }
     func sliced(_ part: EditInterval, id: UUID) -> Self {
         var result = self
@@ -578,7 +620,12 @@ struct TrackTimeline: Codable, Equatable {
     }
     mutating func unlink(_ selection: TimelineSelection) {
         let members = Set(links.filter { !$0.members.isDisjoint(with: selection.ids) }.flatMap(\.members))
-        for i in audio.indices where members.contains(audio[i].id) { audio[i].followsVideo = nil }
+        for i in audio.indices where members.contains(audio[i].id) {
+            if let parent = audio[i].followsVideo {
+                audio[i].speed = video.first { $0.id == parent }?.content.speed
+                audio[i].followsVideo = nil
+            }
+        }
         links.removeAll { !$0.members.isDisjoint(with: selection.ids) }
     }
     /// Establish horizontal continuity first, then compare the two resulting
@@ -636,6 +683,7 @@ struct TrackTimeline: Codable, Equatable {
                    && $0.occurrenceID == sound.occurrenceID && $0.content.sourceID == sound.sourceID
                    && $0.start == sound.start && $0.mapping == sound.mapping }) {
                 result.timeline.audio[i].followsVideo = picture.id
+                result.timeline.audio[i].speed = nil
             }
         }
         result.timeline.pruneRelations()
@@ -1185,7 +1233,7 @@ extension TrackTimeline {
             return map.runs.allSatisfy { $0.duration > .zero && $0.sourceStart.isFinite && $0.sourceEnd.isFinite && $0.sourceStart >= 0 && $0.sourceEnd >= $0.sourceStart && $0.sourceEnd <= duration + 0.001 }
         }
         guard video.allSatisfy({ $0.start >= .zero && valid($0.mapping, sourceID: $0.content.sourceID) }),
-              audio.allSatisfy({ $0.start >= .zero && valid($0.mapping, sourceID: $0.sourceID) && $0.volumeDB.isFinite && (-60...12).contains($0.volumeDB) && $0.fadeIn?.valid != false && $0.fadeOut?.valid != false }) else { throw ProjectError.invalidDocument }
+              audio.allSatisfy({ $0.start >= .zero && valid($0.mapping, sourceID: $0.sourceID) && $0.speed?.valid != false && $0.volumeDB.isFinite && (-60...12).contains($0.volumeDB) && $0.fadeIn?.valid != false && $0.fadeOut?.valid != false }) else { throw ProjectError.invalidDocument }
         var linked = Set<UUID>()
         for link in links {
             guard link.members.count >= 2, link.members.isSubset(of: Set(ids)), linked.isDisjoint(with: link.members) else { throw ProjectError.invalidDocument }
@@ -1342,6 +1390,53 @@ extension TrackTimeline {
                 audio[i].censors = mergedCensors
             }
         }
+    }
+    mutating func setSpeed(_ value: SpeedSettings?, selection: TimelineSelection, removingOnly id: UUID? = nil) {
+        let previous = self
+        let rate = value?.rate ?? 1
+        let clips = projectedClips.map { clip -> TimelineClip in
+            guard selection.video.contains(clip.id), clip.frozenFrame == nil,
+                  id == nil || clip.speed?.id == id, (clip.speed?.rate ?? 1) != rate || (value == nil && clip.speed != nil) else { return clip }
+            var copy = clip; copy.speed = value; return copy
+        }
+        replaceVideoContents(clips)
+        for i in audio.indices where selection.audio.contains(audio[i].id) && audio[i].followsVideo == nil {
+            guard id == nil || audio[i].speed?.id == id,
+                  audio[i].independentRate != rate || (value == nil && audio[i].speed != nil) else { continue }
+            audio[i].setIndependentSpeed(value)
+        }
+
+        // A range edit splits independent tracks into pieces. Keep touching
+        // pieces of the same take together, without moving a parallel track.
+        // The normal picture edit already positions linked items and transitions.
+        typealias Piece = (id: UUID, occurrence: UUID, interval: EditInterval)
+        func starts(_ old: [Piece], _ current: [UUID: EditInterval], selected: Set<UUID>) -> [UUID: EditTime] {
+            var ends: [UUID: [EditTime: EditTime]] = [:]
+            var selectedEnds: [EditTime: Set<EditTime>] = [:]
+            var positions: [UUID: EditTime] = [:]
+            for piece in old.sorted(by: { $0.interval.start < $1.interval.start }) {
+                guard let interval = current[piece.id] else { continue }
+                let edge = piece.interval.start
+                var start = interval.start
+                if start == edge {
+                    if let next = ends[piece.occurrence]?[edge] { start = next }
+                    else if selected.contains(piece.id), let ends = selectedEnds[edge], ends.count == 1, let next = ends.first { start = next }
+                }
+                let end = start + interval.duration
+                ends[piece.occurrence, default: [:]][piece.interval.end] = end
+                if selected.contains(piece.id) { selectedEnds[piece.interval.end, default: []].insert(end) }
+                if start != interval.start { positions[piece.id] = start }
+            }
+            return positions
+        }
+        let linked = Set(links.flatMap(\.members))
+        let pictures = previous.video.filter { !linked.contains($0.id) }.map { ($0.id, $0.occurrenceID, $0.interval) }
+        let sounds = previous.audio.filter { $0.followsVideo == nil }.map { ($0.id, $0.occurrenceID, $0.interval) }
+        let pictureStarts = starts(pictures, Dictionary(uniqueKeysWithValues: video.map { ($0.id, $0.interval) }), selected: selection.video)
+        let soundStarts = starts(sounds, Dictionary(uniqueKeysWithValues: audio.map { ($0.id, $0.interval) }), selected: selection.audio)
+        for i in video.indices { if let start = pictureStarts[video[i].id] { video[i].start = start } }
+        for i in audio.indices { if let start = soundStarts[audio[i].id] { audio[i].start = start } }
+        if !pictureStarts.isEmpty { pruneRelations() }
     }
     /// Compatibility at the *tool API*, not a second saved timeline. Existing
     /// color/crop/effect inspectors edit video payloads; positions remain explicit.
@@ -1573,6 +1668,7 @@ extension TrackTimeline {
             addition.audio[i].id = fresh(addition.audio[i].id)
             addition.audio[i].occurrenceID = fresh(addition.audio[i].occurrenceID)
             addition.audio[i].followsVideo = addition.audio[i].followsVideo.map(fresh)
+            if let speed = addition.audio[i].speed { addition.audio[i].speed?.id = fresh(speed.id) }
             addition.audio[i].start = addition.audio[i].start + position
             addition.audio[i].subtitleWords = addition.audio[i].subtitleWords?.map { var word = $0; word.id = fresh(word.id); word.phraseID = fresh(word.phraseID); return word }
             for r in addition.audio[i].enhancements.indices { addition.audio[i].enhancements[r].id = fresh(addition.audio[i].enhancements[r].id) }

@@ -800,7 +800,7 @@ also reachable through Tools → In this project.
   while retaining other edits. New footage exposed by extending a trim is not
   automatically scanned: Detect again includes it. Clips with no audio are
   left unchanged. No claim of speech recognition or noise-aware detection.
-- **Speed:** 0.25×–4× with slider and quick presets. Audio pitch is retained using
+- **Speed:** 5%–1000% on linked clips, independent audio or video, or a marked range. The slider centers on normal speed, with one-percent steps and quick presets. Audio pitch is retained using
   AVFoundation's spectral time-pitch algorithm for preview and export. Slow
   motion repeats available source frames; no generated intermediate frames.
 
