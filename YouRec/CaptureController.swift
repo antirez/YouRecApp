@@ -187,6 +187,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         var cameraID: String?
     }
     @Published private var deliveredPreview: PreviewGeometry?
+    fileprivate var previewBufferAngle: CGFloat { deliveredPreview?.angle ?? rotationAngle }
     private(set) var previewCanvas: CGSize? {
         get { deliveredPreview?.size }
         set { deliveredPreview = newValue.map { PreviewGeometry(size: $0, angle: rotationAngle) } }
@@ -465,6 +466,11 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     private var finalizing = false
     private var wantsPreview = true
     private var preferredAngle: CGFloat = 90
+    // On the media queue. The effect preview can use the future take's axes
+    // without changing the dimensions of the running camera output.
+    private var idleEffectAngle: CGFloat?
+    // Ignore exposures queued before the shutter while the data output changes axes.
+    private var firstWriterFrame: (lens: String, landscape: Bool, after: Double)?
     private var landscapeFrontEnabled = false
     private var captureCanvas: CGSize?
     private var deliveredCanvas: CGSize?
@@ -1399,7 +1405,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         queue.async {
             guard !self.dualEnabled, !self.captureActive, !self.finalizing, !self.landscapeFrontEnabled else { return }
             self.preferredAngle = captureAngle
-            self.applyConnectionRotation()
+            self.movie.queue.async { self.idleEffectAngle = captureAngle }
         }
     }
     private func applyConnectionRotation() {
@@ -1413,6 +1419,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             }
         }
         let applied = preferredAngle
+        movie.queue.async { self.idleEffectAngle = applied }
         publish { if $0.rotationAngle != applied { $0.rotationAngle = applied } }
     }
 
@@ -1423,6 +1430,9 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         #endif
         finishEffectPosition(); cancelEffectFrameTools()
         if state != .paused && !hasActiveTake {
+            // Sample the posture at the shutter even if its KVO notification
+            // hasn't reached the capture queue yet.
+            refreshRotation()
             let framing = fittedPreviewCanvas(landscape: interfaceOrientation.isLandscape)
             takePreviewIsWide = framing.width > framing.height
             frozenAngles = rotationPool.mapValues { ($0.videoRotationAngleForHorizonLevelCapture, $0.videoRotationAngleForHorizonLevelPreview) }
@@ -1505,6 +1515,19 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         refreshMicrophones()
         requestedStop = false
         next = .stop
+        let writerAngle = preferredAngle
+        let lens = input?.device.uniqueID
+        let changesAxes = !dualEnabled && movie.connection(with: .video).map {
+            $0.videoRotationAngle != writerAngle && $0.isVideoRotationAngleSupported(writerAngle)
+        } == true
+        movie.queue.sync {
+            firstWriterFrame = nil
+            if changesAxes, let lens, let previous = observedPreview, previous.cameraID == lens,
+               previous.size.width != previous.size.height {
+                let swap = !Int(((writerAngle - previous.angle) / 90).rounded()).isMultiple(of: 2)
+                firstWriterFrame = (lens, (previous.size.width > previous.size.height) != swap, Self.hostTime)
+            }
+        }
         applyConnectionRotation()
         publish { $0.state = .starting }
         let effects = dualEnabled ? videoEffects.filter { $0.kind != .dollyZoom && $0.kind != .crashZoom } : videoEffects
@@ -3010,7 +3033,22 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             }
             previewFrames.store(pixel, angle: angle, mirrored: connection.isVideoMirrored)
             effectFrameAngle = angle; effectFrameMirrored = connection.isVideoMirrored
-            if !movie.isRecording { liveEffects.submit(pixel,time:sampleBuffer.presentationTimeStamp.seconds,recording:false,angle:effectFrameAngle,mirrored:effectFrameMirrored,cameraStamp:effectCameraStamp,sourceCameraID:effectSourceCameraID,sensorTransform:singleFollow.sensorTransform) }
+            if !movie.isRecording { liveEffects.submit(pixel,time:sampleBuffer.presentationTimeStamp.seconds,recording:false,angle:effectFrameAngle,mirrored:effectFrameMirrored,cameraStamp:effectCameraStamp,sourceCameraID:effectSourceCameraID,sensorTransform:singleFollow.sensorTransform, idleEffectAngle: idleEffectAngle) }
+            if movie.isRecording, let first = firstWriterFrame {
+                if first.lens == effectSourceCameraID {
+                    if frameTime < first.after { return }
+                    if (size.width > size.height) != first.landscape {
+                        if frameTime - first.after > 2 {
+                            // An unsupported or interrupted format transition must not
+                            // leave Record waiting indefinitely for its first frame.
+                            movie.stopRecording()
+                            publish { $0.warning = "The camera could not start in the selected orientation. Please try recording again." }
+                        }
+                        return
+                    }
+                }
+                firstWriterFrame = nil
+            }
         }
         guard let clock = session.synchronizationClock, !CFEqual(clock, host) else { movie.appendVideo(sampleBuffer); return }
         var timing = CMSampleTimingInfo()
@@ -3499,7 +3537,7 @@ struct CameraPreview: UIViewRepresentable {
                 if connection.automaticallyAdjustsVideoMirroring { connection.automaticallyAdjustsVideoMirroring = false }
                 if connection.isVideoMirrored != mirrored { connection.isVideoMirrored = mirrored }
             }
-            let angle = (pictureAngle - connection.videoRotationAngle) * (connection.isVideoMirrored ? -1 : 1) * .pi / 180
+            let angle = CameraFraming.rotation(from: connection.videoRotationAngle, to: pictureAngle, sourceMirrored: connection.isVideoMirrored) * .pi / 180
             let sideways = abs(sin(angle)) > 0.5
             let video = previewLayer.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
             guard video.width > 1, video.height > 1, !bounds.isEmpty else { return }
@@ -3515,7 +3553,7 @@ struct CameraPreview: UIViewRepresentable {
         }
         private func layoutAssistedFrame() {
             guard let display = assistLayer, let effectsView else { return }
-            let rotation = (effectsView.previewAngle - assistedFrameAngle) * .pi / 180
+            let rotation = CameraFraming.rotation(from: assistedFrameAngle, to: effectsView.previewAngle, sourceMirrored: assistedFrameMirrored) * .pi / 180
             let sideways = abs(sin(rotation)) > 0.5
             CATransaction.begin(); CATransaction.setDisableActions(true)
             display.bounds = CGRect(origin: .zero, size: sideways ? CGSize(width: bounds.height, height: bounds.width) : bounds.size)
@@ -3581,7 +3619,7 @@ struct CameraPreview: UIViewRepresentable {
                       frozenImage.isHidden, previewLayer.connection != nil else { return }
                 let picture = nativePictureRect
                 if let effectsView, (assistLayer != nil || (!effectsView.isHidden && !effectsView.nativeOverlay)), let size = camera.previewCanvas {
-                    guard let output = effectsView.captureOutputPoint(at: point, sourceSize: size) else { return }
+                    guard let output = effectsView.captureOutputPoint(at: point, sourceSize: size, sourceAngle: camera.previewBufferAngle) else { return }
                     camera.autofocus(at: output, marker: point, inOutputPixels: true)
                 } else if picture.contains(point) {
                     camera.autofocus(at: previewLayer.captureDevicePointConverted(fromLayerPoint: previewLayer.convert(point, from: layer)), marker: point)

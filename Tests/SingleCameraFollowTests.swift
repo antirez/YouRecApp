@@ -146,6 +146,14 @@ enum SingleCameraFollowTests {
                           "Move the saved crop in the correct direction on either camera")
                 let restored = CameraFraming.sensorPoint(target, angle: angle, mirrored: mirror)
                 try check(hypot(restored.x - center.x, restored.y - center.y) < 1e-6, "Sensor and preview coordinates round-trip")
+                for displayAngle: CGFloat in [0, 90, 180, 270] {
+                    for previewMirror in [false, true] {
+                        let delta = CameraFraming.rotation(from: angle, to: displayAngle, sourceMirrored: mirror)
+                        let shown = CameraFraming.oriented(target, angle: delta, mirrored: mirror != previewMirror)
+                        let expected = CameraFraming.oriented(center, angle: displayAngle, mirrored: previewMirror)
+                        try check(shown == expected, "An asymmetric landmark stays put when capture and display axes differ")
+                    }
+                }
                 try validatePixels(left, result.imageBuffer!, crop: follow.crop)
             }
         }

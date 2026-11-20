@@ -447,6 +447,9 @@ enum CaptureDiagnostics {
             if rotate {
                 if !camera.focusPeaking { camera.toggleFocusPeaking() }
                 guard let bounds = camera.probePreviewLayout()["bounds"] as? [Double], bounds.count == 4 else { throw ProjectError.invalidMedia }
+                let initial = await camera.probeSnapshot()
+                guard let outputAngle = initial["connectionRotation"] as? Double,
+                      var lastFrame = initial["previewSerial"] as? UInt64 else { throw ProjectError.invalidMedia }
                 var changes = 0, samples = 0
                 for turns in [1, 0, 3, 1] {
                     camera.probeLockedRotation(turns)
@@ -457,7 +460,13 @@ enum CaptureDiagnostics {
                         samples += 1
                         if abs(rect[2] - bounds[2]) > 2 || abs(rect[3] - bounds[3]) > 2 { changes += 1 }
                     }
-                    guard camera.rotationAngle == wanted else { throw ProjectError.invalidMedia }
+                    let snapshot = await camera.probeSnapshot()
+                    guard snapshot["rotation"] as? Double == wanted,
+                          snapshot["connectionRotation"] as? Double == outputAngle,
+                          let serial = snapshot["previewSerial"] as? UInt64, serial > lastFrame else {
+                        throw NSError(domain: "CameraQA", code: 1, userInfo: [NSLocalizedDescriptionKey: "Turning the device changed the idle camera output or interrupted frame delivery"])
+                    }
+                    lastFrame = serial
                 }
                 report["lockedRotationSamples"] = samples; report["incorrectViewportSamples"] = changes
                 guard changes == 0 else { throw NSError(domain: "CameraQA", code: 1, userInfo: [NSLocalizedDescriptionKey: "Locked preview changed size during rotation"]) }

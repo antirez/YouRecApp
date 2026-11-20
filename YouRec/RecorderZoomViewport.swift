@@ -245,7 +245,7 @@ final class RecorderZoomViewport: UIView {
         guard let display = widerPicture, let source = widerGeometry else { return }
         if #available(iOS 17.4, *), !display.isReadyForDisplay { return }
         let image = imageRect(for: camera)
-        let angle = (camera.previewRotationAngle - source.angle) * .pi / 180
+        let angle = CameraFraming.rotation(from: source.angle, to: camera.previewRotationAngle, sourceMirrored: source.mirrored) * .pi / 180
         let sideways = abs(sin(angle)) > 0.5
         let sensorSize = sideways ? CGSize(width: source.size.height, height: source.size.width) : source.size
         // Different-aspect clips use the writer's aspect fit. Don't stretch a

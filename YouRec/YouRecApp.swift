@@ -117,6 +117,7 @@ final class RecordingAppDelegate: NSObject, UIApplicationDelegate, URLSessionDel
         UIDevice.current.userInterfaceIdiom == .pad && Self.allowedOrientations == .allButUpsideDown ? .all : Self.allowedOrientations
     }
     static func setOrientationLock(_ orientation: UIInterfaceOrientation?, animated: Bool = true) {
+        let previous = allowedOrientations
         switch orientation {
         case .portrait: allowedOrientations = .portrait
         case .landscapeLeft: allowedOrientations = .landscapeLeft
@@ -124,6 +125,7 @@ final class RecordingAppDelegate: NSObject, UIApplicationDelegate, URLSessionDel
         case .portraitUpsideDown: allowedOrientations = .portraitUpsideDown
         default: allowedOrientations = .allButUpsideDown
         }
+        guard allowedOrientations != previous else { return }
         let update = {
             for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
                 for window in scene.windows {
