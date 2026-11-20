@@ -37,6 +37,20 @@ func inspectLogRecording(root: URL) async throws {
 
 func colorGradeTests(root: URL) async throws {
     try localRecoveryTests()
+    if #available(macOS 26, iOS 26, *) {
+        var buffer: CVPixelBuffer?
+        try require(CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess, "Allocate Log metadata test frame")
+        let pixel = buffer!
+        try require(LogColor.profile(pixel) == nil, "Untagged frame has no Log profile")
+        for (profile, tag) in [(LUTInput.appleLog, kCVImageBufferLogTransferFunction_AppleLog),
+                               (.appleLog2, kCVImageBufferLogTransferFunction_AppleLog2)] {
+            LogColor.tag(pixel, profile: profile)
+            try require(CVBufferCopyAttachment(pixel, kCVImageBufferLogTransferFunctionKey, nil) as? String == tag as String, "Write Apple's exact Log metadata")
+            var format: CMVideoFormatDescription?
+            try require(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pixel, formatDescriptionOut: &format) == noErr, "Build tagged format description")
+            try require(LogColor.profile(pixel) == profile && LogColor.profile(format!) == profile, "Read both frame and track Log metadata")
+        }
+    }
     let identity = "TITLE \"Identity\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
     let cube = try CubeLUT(data: Data(identity.utf8))
     try require(cube.dimension == 2 && cube.rgba.count == 8 * 16, "CUBE lattice and channel count")

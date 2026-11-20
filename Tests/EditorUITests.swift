@@ -856,7 +856,7 @@ final class EditorUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["recorder.colorNotice"].isHittable)
         let color = XCTAttachment(screenshot: app.screenshot())
         color.name = "Camera settings typography and segmented recording color"; color.lifetime = .keepAlways; add(color)
-        let projectHeader = app.staticTexts["This project"]
+        let projectHeader = app.descendants(matching: .any).matching(NSPredicate(format: "label ==[c] 'This project'")).firstMatch
         revealInViewport(projectHeader, scroll: list)
         XCTAssertTrue(projectHeader.isHittable, "Current project details remain available in camera settings")
         let mirror = app.switches["recorder.mirrorPreview"]
@@ -6676,6 +6676,32 @@ final class EditorUITests: XCTestCase {
         style.tap()
     }
 
+    func testPreviewFlashCutAndStillOnOrdinaryFootage() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--editor-preview", "--reset-ui-fixture", "--multiselect-fixture"]
+        app.launchEnvironment["YOUREC_RECOVERY_TEST_RUN"] = UUID().uuidString
+        app.launch()
+        XCTAssertTrue(app.buttons["Tools"].waitForExistence(timeout: 30))
+        app.buttons["Next change"].tap()
+        openTimelineTransition(in: app)
+        let play = app.buttons["transition.play"]
+        for style in ["flashCut", "still"] {
+            selectTransitionStyle(style, in: app)
+            expectation(for: NSPredicate(format: "exists == true AND enabled == true"), evaluatedWith: play)
+            waitForExpectations(timeout: 40)
+            let slider = app.sliders["Transition preview position"]
+            slider.adjust(toNormalizedSliderPosition: 0.05)
+            play.tap()
+            expectation(for: NSPredicate { _, _ in slider.normalizedSliderPosition > 0.65 }, evaluatedWith: slider)
+            waitForExpectations(timeout: 12)
+            slider.adjust(toNormalizedSliderPosition: 0.25)
+            XCTAssertFalse(app.buttons["Retry"].exists)
+        }
+        app.buttons["transition.apply"].tap()
+        XCTAssertTrue(app.buttons["Tools"].waitForExistence(timeout: 15))
+    }
+
     func testExpandedTransitionControlsAndAudioPersistence() throws {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launchArguments = ["--editor-preview", "--reset-ui-fixture"]; app.launch()
@@ -7258,6 +7284,32 @@ final class EditorUITests: XCTestCase {
         let confirm = app.buttons.matching(NSPredicate(format: "label == 'Add' OR label BEGINSWITH 'Add (' OR label == 'Choose' OR label == 'Done'")).firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
         confirm.tap()
+    }
+
+    // Seed the simulator's Photos library with three JPEGs before running.
+    func testAddThreePhotosAtPlayhead() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--editor-preview", "--reset-ui-fixture", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchEnvironment["YOUREC_RECOVERY_TEST_RUN"] = UUID().uuidString
+        app.launch()
+        let tools = app.buttons["Tools"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 30))
+        let duration = app.staticTexts["editor.duration"]
+        XCTAssertEqual(duration.label, "0:18.00")
+        tools.tap()
+        app.buttons["tools.addVideo"].tap()
+        app.buttons["From Photos"].tap()
+        let photos = app.images.matching(identifier: "PXGGridLayout-Info").matching(NSPredicate(format: "label BEGINSWITH[c] 'Photo,'"))
+        guard photos.element(boundBy: 2).waitForExistence(timeout: 12) else { throw XCTSkip("Needs three seeded JPEGs") }
+        for index in [2, 0, 1] {
+            photos.element(boundBy: index).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        confirmPhotoVideos(in: app)
+        expectation(for: NSPredicate(format: "label == '0:27.00'"), evaluatedWith: duration)
+        waitForExpectations(timeout: 60)
+        app.buttons["Undo"].tap()
+        XCTAssertEqual(duration.label, "0:18.00")
     }
 
     func testAddVideoFromPhotosAtPlayheadAndUndo() throws {
@@ -9818,10 +9870,7 @@ final class EditorUITests: XCTestCase {
 
     private func zoomTimePicker(in app: XCUIApplication) -> XCUIElement {
         let picker = app.descendants(matching: .any).matching(identifier: "recorder.transition").firstMatch
-        for _ in 0..<6 {
-            if picker.exists && picker.isHittable { break }
-            app.swipeUp()
-        }
+        revealInViewport(picker, scroll: app.descendants(matching: .any)["recorder.settingsControls"].firstMatch)
         return picker
     }
 
@@ -10212,9 +10261,17 @@ final class EditorUITests: XCTestCase {
         let app = XCUIApplication(); app.launchArguments = ["--recorder-controls-test"]; app.launch()
         XCTAssertTrue(app.buttons["recorder.settings"].waitForExistence(timeout: 10))
         openMoreCameraSettings(in: app)
-        zoomTimePicker(in: app).tap(); app.buttons["5 seconds"].tap(); app.buttons["recorder.settingsDone"].tap()
-        app.buttons["recorder.zoom"].tap()
-        let duration = app.otherElements["recorder.zoom.duration"]
+        let close = app.buttons["recorder.settingsDone"], zoom = app.buttons["recorder.zoom"]
+        func dismissSettings() {
+            close.tap()
+            XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+            expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: zoom)
+            waitForExpectations(timeout: 5)
+        }
+        zoomTimePicker(in: app).tap(); app.buttons["5 seconds"].tap(); dismissSettings()
+        zoom.tap()
+        let duration = app.descendants(matching: .any).matching(identifier: "recorder.zoom.duration").firstMatch
+        XCTAssertTrue(duration.waitForExistence(timeout: 5))
         XCTAssertTrue(duration.isHittable)
         func drag(_ points: CGFloat) {
             let start = duration.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
@@ -10230,7 +10287,7 @@ final class EditorUITests: XCTestCase {
         XCTAssertEqual(duration.value as? String, "6 seconds")
         openMoreCameraSettings(in: app)
         XCTAssertEqual(zoomTimePicker(in: app).value as? String, "6 seconds")
-        zoomTimePicker(in: app).tap(); app.buttons["Instant"].tap(); app.buttons["recorder.settingsDone"].tap()
+        zoomTimePicker(in: app).tap(); app.buttons["Instant"].tap(); dismissSettings()
         XCTAssertTrue(duration.isHittable, "Zero duration stays adjustable")
         drag(29); XCTAssertEqual(duration.value as? String, "Instant")
         drag(-29); XCTAssertEqual(duration.value as? String, "1 second")
