@@ -181,10 +181,10 @@ struct RecorderView: View {
             let previewSpace = CGSize(width: max(1, geometry.size.width - sideInset),
                                       height: max(1, geometry.size.height - bottomInset))
             let fitsFrame = camera.dualActive || frameToolActive || optical || fitRecordedFrame || camera.frontLandscape
-            let interfaceCanvas = CGSize(width: landscape ? 16 : 9, height: landscape ? 9 : 16)
-            // The dual compositor follows the interface while framing is unlocked.
-            // Size the viewport in the layout pass that turns the controls.
-            let fitCanvas = camera.dualActive && !keepFraming ? interfaceCanvas : camera.previewLayoutCanvas ?? interfaceCanvas
+            // Use the new phone bounds in the same layout pass as the turn.
+            // A narrow iPad window can still have a landscape interface.
+            let wideInterface = UIDevice.current.userInterfaceIdiom == .pad ? orientation.isLandscape : landscape
+            let fitCanvas = camera.fittedPreviewCanvas(landscape: wideInterface)
             let wideFrame = AVMakeRect(aspectRatio: fitCanvas, insideRect: CGRect(origin: .zero, size: previewSpace))
             // The picture is centered on the full display, while the controls
             // are laid out in the safe area. Express its edges in control coordinates.

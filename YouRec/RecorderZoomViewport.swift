@@ -139,7 +139,7 @@ final class RecorderZoomViewport: UIView {
     private func update(_ move: Move) {
         guard let camera, let start = move.start, let previous = move.target else { return }
         guard camera.cameraID == move.lens, !camera.switchingCamera, !camera.dualActive else { reset(); return }
-        let image = imageRect(for: camera.previewLayoutCanvas)
+        let image = imageRect(for: camera)
         guard image.width > 0, image.height > 0 else { reset(); return }
         let angle = camera.previewRotationAngle, mirror = camera.frontPreviewMirrored
         func displayed(_ point: CGPoint) -> CGPoint { CameraFraming.oriented(point, angle: angle, mirrored: mirror) }
@@ -213,10 +213,12 @@ final class RecorderZoomViewport: UIView {
         }
     }
 
-    private func imageRect(for canvas: CGSize?) -> CGRect {
-        guard let canvas, canvas.width > 0, canvas.height > 0 else { return bounds }
+    private func imageRect(for camera: CaptureController) -> CGRect {
+        let orientation = window?.windowScene?.interfaceOrientation ?? camera.interfaceOrientation
+        let canvas = camera.fittedPreviewCanvas(landscape: orientation.isLandscape)
+        guard canvas.width > 0, canvas.height > 0 else { return bounds }
         let x = bounds.width / canvas.width, y = bounds.height / canvas.height
-        let scale = picture.previewLayer.videoGravity == .resizeAspectFill ? max(x, y) : min(x, y)
+        let scale = picture.pictureGravity == .resizeAspectFill ? max(x, y) : min(x, y)
         let size = CGSize(width: canvas.width * scale, height: canvas.height * scale)
         return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
     }
@@ -242,7 +244,7 @@ final class RecorderZoomViewport: UIView {
         }
         guard let display = widerPicture, let source = widerGeometry else { return }
         if #available(iOS 17.4, *), !display.isReadyForDisplay { return }
-        let image = imageRect(for: camera.previewLayoutCanvas)
+        let image = imageRect(for: camera)
         let angle = (camera.previewRotationAngle - source.angle) * .pi / 180
         let sideways = abs(sin(angle)) > 0.5
         let sensorSize = sideways ? CGSize(width: source.size.height, height: source.size.width) : source.size

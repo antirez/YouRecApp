@@ -1433,6 +1433,20 @@ final class EditorUITests: XCTestCase {
             app.activate()
         } else { app.launch() }
         XCTAssertTrue(app.buttons["recorder.camera"].waitForExistence(timeout: 20))
+        let preview = app.descendants(matching: .any)["recorder.preview"].firstMatch
+        #if !targetEnvironment(simulator)
+        let record = app.buttons["recorder.record"]
+        expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: record)
+        waitForExpectations(timeout: 30)
+        func nativeAngle() -> Double? {
+            let report = preview.value as? String ?? ""
+            guard let marker = report.range(of: "; native angle: "),
+                  let value = report[marker.upperBound...].split(separator: ";").first else { return nil }
+            return Double(value)
+        }
+        let initialAngle = nativeAngle()
+        XCTAssertGreaterThanOrEqual(initialAngle ?? -1, 0)
+        #endif
         let turns: [UIDeviceOrientation] = [.landscapeLeft, .landscapeRight, .landscapeLeft, .portrait, .landscapeRight, .portrait]
         for (index, orientation) in turns.enumerated() {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -1456,11 +1470,13 @@ final class EditorUITests: XCTestCase {
                 return (size.width > size.height) == orientation.isLandscape
             }, evaluatedWith: app)
             waitForExpectations(timeout: 5)
-            let preview = app.descendants(matching: .any)["recorder.preview"].firstMatch
             let interface: UIInterfaceOrientation = orientation == .portrait ? .portrait :
                 orientation == .landscapeLeft ? .landscapeRight : .landscapeLeft
             XCTAssertTrue((preview.value as? String)?.contains("System turn \(interface.rawValue): 0 ms") == true,
                           "The actual window should accept the turn without animating the camera picture")
+            #if !targetEnvironment(simulator)
+            XCTAssertEqual(nativeAngle(), initialAngle, "Turning the preview must keep the live camera connection in the same orientation")
+            #endif
         }
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "Camera after turns"; shot.lifetime = .keepAlways; add(shot)
