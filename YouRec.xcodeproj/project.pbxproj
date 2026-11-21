@@ -108,6 +108,7 @@
 		B00000000000000000000105 /* EditorController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000205 /* EditorController.swift */; };
 		B00000000000000000000106 /* RecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000206 /* RecorderView.swift */; };
 		B0000000000000000000F168 /* RecorderFrontLight.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000E168 /* RecorderFrontLight.swift */; };
+		B0000000000000000000F317 /* RecorderTeleprompter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000E317 /* RecorderTeleprompter.swift */; };
 		B0000000000000000000F171 /* RecorderZoomViewport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000E171 /* RecorderZoomViewport.swift */; };
 		B34D51FEABFA498FF0F34FCA /* Data+Serialization.swift in Sources */ = {isa = PBXBuildFile; fileRef = B334A120318EAE8FC18755E2 /* Data+Serialization.swift */; };
 		BE464E73616BD7FA1F528995 /* FileManager+ZIP.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03A4DB522E4E76E34A370F6 /* FileManager+ZIP.swift */; };
@@ -292,6 +293,7 @@
 		B00000000000000000000205 /* EditorController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorController.swift; sourceTree = "<group>"; };
 		B00000000000000000000206 /* RecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderView.swift; sourceTree = "<group>"; };
 		B0000000000000000000E168 /* RecorderFrontLight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderFrontLight.swift; sourceTree = "<group>"; };
+		B0000000000000000000E317 /* RecorderTeleprompter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderTeleprompter.swift; sourceTree = "<group>"; };
 		B0000000000000000000E171 /* RecorderZoomViewport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderZoomViewport.swift; sourceTree = "<group>"; };
 		B334A120318EAE8FC18755E2 /* Data+Serialization.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "Data+Serialization.swift"; sourceTree = "<group>"; };
 		B9BE378AC604381F81C94919 /* Archive+Progress.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "Archive+Progress.swift"; sourceTree = "<group>"; };
@@ -571,6 +573,7 @@
 				A18200000000000000000002 /* RecorderAppearance.swift */,
 				E7D271000000000000000002 /* OrderedMediaPicker.swift */,
 				B0000000000000000000E168 /* RecorderFrontLight.swift */,
+				B0000000000000000000E317 /* RecorderTeleprompter.swift */,
 				B0000000000000000000E171 /* RecorderZoomViewport.swift */,
 				D17300000000000000000102 /* CameraCrop.metal */,
 				B09000000000000000000002 /* ZoomTransition.swift */,
@@ -887,6 +890,7 @@
 				A18200000000000000000001 /* RecorderAppearance.swift in Sources */,
 				E7D271000000000000000001 /* OrderedMediaPicker.swift in Sources */,
 				B0000000000000000000F168 /* RecorderFrontLight.swift in Sources */,
+				B0000000000000000000F317 /* RecorderTeleprompter.swift in Sources */,
 				B0000000000000000000F171 /* RecorderZoomViewport.swift in Sources */,
 				D17300000000000000000002 /* CameraCrop.metal in Sources */,
 				B09000000000000000000001 /* ZoomTransition.swift in Sources */,

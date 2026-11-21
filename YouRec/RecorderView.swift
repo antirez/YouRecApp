@@ -41,6 +41,7 @@ private struct RecordingColorControls: View {
 /// Footage is the entire recorder. Everything else is a lightweight overlay;
 /// secondary controls live in the drawer, without taking space from the preview.
 struct RecorderView: View {
+    @StateObject private var promptPosition = TeleprompterPosition()
     @State private var recordingAudioOpen = false
     @State private var dualLayoutEditing = false
     @State private var frontLightEnabled = false
@@ -156,6 +157,13 @@ struct RecorderView: View {
             }
         }
     }
+    private var promptSpace: some View {
+        Spacer(minLength: 12).frame(maxWidth: .infinity).overlay(alignment: .top) {
+            CameraTeleprompter(recording: recording && !settingsOpen && !effectsOpen && !adjustingHorizon,
+                               position: promptPosition)
+        }
+    }
+
     private var recording: Bool { camera.state == .recording }
     private var keepFraming: Bool { camera.hasActiveTake || camera.state == .paused }
     private var orientation: UIInterfaceOrientation {
@@ -249,7 +257,7 @@ struct RecorderView: View {
                             }.frame(height: toolbarHeight)
                             if camera.effectThermalWarning { effectThermalBanner.padding(.top,8) }
                             if let warning = camera.warning { warningBanner(warning).padding(.top, 8) }
-                            Spacer()
+                            promptSpace
                             projectChip
                             if camera.crashAvailable || camera.dollyAvailable { cameraEffectControls }
                             if zoomOpen && !camera.dualActive { zoomPresets.padding(.bottom, 8) }
@@ -263,7 +271,7 @@ struct RecorderView: View {
                         topBar(compact: true)
                         if camera.effectThermalWarning { effectThermalBanner.padding(.top,8) }
                         if let warning = camera.warning { warningBanner(warning).padding(.top, 12) }
-                        Spacer(minLength: 12)
+                        promptSpace
                         projectChip.padding(.bottom, 6)
                         if camera.crashAvailable || camera.dollyAvailable { cameraEffectControls.padding(.bottom,6) }
                         if zoomOpen && !camera.dualActive { zoomPresets.padding(.bottom, 10) }
@@ -358,7 +366,7 @@ struct RecorderView: View {
             .sheet(isPresented: $settingsOpen) {
                 CameraSettings(camera: camera, project: project, frontLightEnabled: $frontLightEnabled,
                                adjustHorizon: { settingsOpen = false; adjustingHorizon = true },
-                               close: { settingsOpen = false })
+                               expand: { settingsDetent = .large }, close: { settingsOpen = false })
                     .presentationDetents([.height(430), .large], selection: $settingsDetent)
                     .presentationDragIndicator(.visible)
                     .presentationContentInteraction(.resizes)
@@ -373,6 +381,9 @@ struct RecorderView: View {
         }
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        .onChange(of: camera.state) { _, state in
+            if state == .idle { promptPosition.rewind() }
+        }
         .onChange(of: camera.dualActive) { _, active in
             if active { zoomOpen = false; apertureOpen = false } else { dualLayoutEditing = false }
         }
@@ -738,6 +749,7 @@ private struct CameraSettings: View {
     let project: Project?
     @Binding var frontLightEnabled: Bool
     let adjustHorizon: () -> Void
+    let expand: () -> Void
     let close: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var help: String?
@@ -805,6 +817,13 @@ private struct CameraSettings: View {
                     Text(RecordingColorControls.note(for: camera))
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("recorder.colorNotice")
+                }
+                Section {
+                    NavigationLink {
+                        TeleprompterSettings(close: close).onAppear(perform: expand)
+                    } label: {
+                        TeleprompterSettingsLabel()
+                    }.accessibilityIdentifier("recorder.teleprompter")
                 }
                 RecorderSettings(camera: camera, project: project, adjustHorizon: adjustHorizon)
             }

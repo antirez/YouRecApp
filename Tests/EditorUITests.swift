@@ -10607,6 +10607,110 @@ final class EditorUITests: XCTestCase {
     }
     #endif
 
+    #if targetEnvironment(simulator)
+    func testTeleprompterSettingsAndManualScrolling() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchArguments = ["--recorder-controls-test"]
+        app.launch()
+        func openPrompt() {
+            openMoreCameraSettings(in: app)
+            let entry = app.buttons["recorder.teleprompter"]
+            revealInViewport(entry, scroll: app.collectionViews["recorder.settingsControls"])
+            entry.tap()
+        }
+        openPrompt()
+        let enabled = app.switches["prompt.enabled"]
+        if enabled.value as? String != "1" { enabled.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap() }
+        app.buttons["Duration"].tap()
+        app.buttons.containing(.staticText, identifier: "Reading time").firstMatch.tap()
+        XCTAssertEqual(app.pickerWheels.count, 2)
+        app.pickerWheels.element(boundBy: 1).adjust(toPickerWheelValue: "15 sec")
+        app.buttons["Scroll"].tap()
+        let editor = app.textViews["prompt.script"]
+        if !(editor.value as? String ?? "").contains("Read the first line.") {
+            editor.tap()
+            editor.typeText("Read the first line.\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen.")
+        }
+        app.buttons["prompt.done"].tap()
+        let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
+        XCTAssertTrue(reader.waitForExistence(timeout: 5))
+        reader.swipeUp()
+        XCTAssertNotEqual(reader.value as? String, "0%")
+        XCUIDevice.shared.orientation = .landscapeRight
+        XCTAssertTrue(reader.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(reader.frame.height, 55)
+        XCTAssertNotEqual(reader.value as? String, "0%")
+        XCTAssertTrue(app.buttons["recorder.record"].isHittable)
+        XCUIDevice.shared.orientation = .portrait
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        XCTAssertTrue(reader.label.contains("Read the first line."))
+        openPrompt()
+        enabled.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        app.buttons["prompt.done"].tap()
+        XCTAssertFalse(reader.exists)
+    }
+    #endif
+
+    func testTimedTeleprompterSeeksAtOriginalRateAndPausesWithRecording() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        let script = (1...60).map { "Reading line \($0)" }.joined(separator: "\n")
+        app.launchArguments = ["--recorder-controls-test", "-teleprompter.enabled", "YES",
+                               "-teleprompter.script", script.debugDescription, "-teleprompter.mode", "duration",
+                               "-teleprompter.seconds", "35"]
+        app.launch()
+        dismissCameraNotification()
+        let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
+        let record = app.buttons["recorder.record"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 15))
+        XCTAssertEqual(reader.label, script)
+        func percent() throws -> Int {
+            let value = try XCTUnwrap(reader.value as? String)
+            return try XCTUnwrap(Int(value.dropLast()))
+        }
+        func secondsPerPercent() throws -> Double {
+            let start = try percent()
+            let clock = Date()
+            Thread.sleep(forTimeInterval: 2)
+            let delta = try percent() - start
+            XCTAssertGreaterThan(delta, 0)
+            return -clock.timeIntervalSinceNow / Double(max(1, delta))
+        }
+        XCTAssertEqual(try percent(), 0)
+        expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: record)
+        waitForExpectations(timeout: 20)
+        record.tap()
+        XCTAssertTrue(app.buttons["Pause recording"].waitForExistence(timeout: 12))
+        XCTAssertEqual(try secondsPerPercent(), 0.35, accuracy: 0.10)
+        let preview = XCTAttachment(screenshot: app.screenshot())
+        preview.name = "Teleprompter during recording"
+        preview.lifetime = .keepAlways
+        add(preview)
+        let nearBottom = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+        let nearTop = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15))
+        let beforeDrag = try percent()
+        nearBottom.press(forDuration: 0.1, thenDragTo: nearTop, withVelocity: .slow, thenHoldForDuration: 0.2)
+        XCTAssertGreaterThan(try percent(), beforeDrag + 3)
+        XCTAssertEqual(try secondsPerPercent(), 0.35, accuracy: 0.10)
+        app.buttons["Pause recording"].tap()
+        XCTAssertTrue(app.buttons["Resume recording"].waitForExistence(timeout: 12))
+        let paused = try percent()
+        Thread.sleep(forTimeInterval: 1.1)
+        XCTAssertEqual(try percent(), paused)
+        record.tap()
+        XCTAssertTrue(app.buttons["Pause recording"].waitForExistence(timeout: 12))
+        XCTAssertEqual(try secondsPerPercent(), 0.35, accuracy: 0.10)
+        record.tap()
+        expectation(for: NSPredicate(format: "value == '0%'"), evaluatedWith: reader)
+        waitForExpectations(timeout: 12)
+    }
+
     func testCameraAudioPlaybackPreferencePersists() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
