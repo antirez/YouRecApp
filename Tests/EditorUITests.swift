@@ -10654,6 +10654,55 @@ final class EditorUITests: XCTestCase {
         app.buttons["prompt.done"].tap()
         XCTAssertFalse(reader.exists)
     }
+
+    func testTeleprompterAppearancePersistsAndPreservesPosition() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        let script = (1...32).map { "Line \($0). Read at your own pace." }.joined(separator: "\n")
+        app.launchArguments = ["--recorder-controls-test", "-teleprompter.enabled", "YES",
+                               "-teleprompter.mode", "scroll", "-teleprompter.script", script.debugDescription]
+        let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
+        let background = app.buttons["prompt.background"]
+        let slider = app.sliders["prompt.textSize"]
+        func openAppearance() {
+            openMoreCameraSettings(in: app)
+            let entry = app.buttons["recorder.teleprompter"]
+            revealInViewport(entry, scroll: app.collectionViews["recorder.settingsControls"])
+            entry.tap()
+            revealInViewport(slider, scroll: app.collectionViews["prompt.settings"])
+        }
+        func select(_ title: String) {
+            background.tap()
+            app.buttons[title].firstMatch.tap()
+        }
+        app.launch()
+        XCTAssertTrue(reader.waitForExistence(timeout: 15))
+        let bottom = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        let top = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2))
+        bottom.press(forDuration: 0.1, thenDragTo: top, withVelocity: .slow, thenHoldForDuration: 0.4)
+        let before = try XCTUnwrap(reader.value as? String)
+        XCTAssertNotEqual(before, "0%")
+        openAppearance()
+        for title in ["Light shade", "Medium shade", "Dark shade", "Outline only"] {
+            select(title)
+            XCTAssertTrue(background.label.contains(title) || (background.value as? String) == title)
+        }
+        slider.adjust(toNormalizedSliderPosition: 0.75)
+        let size = try XCTUnwrap(slider.value as? String)
+        XCTAssertGreaterThan(try XCTUnwrap(Int(size.split(separator: " ")[0])), 24)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Outlined teleprompter appearance"
+        shot.lifetime = .keepAlways
+        add(shot)
+        app.buttons["prompt.done"].tap()
+        XCTAssertEqual(reader.value as? String, before)
+        app.terminate()
+        app.launch()
+        openAppearance()
+        XCTAssertTrue(background.label.contains("Outline only") || (background.value as? String) == "Outline only")
+        XCTAssertEqual(slider.value as? String, size)
+    }
     #endif
 
     func testTimedTeleprompterSeeksAtOriginalRateAndPausesWithRecording() throws {

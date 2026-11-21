@@ -5,11 +5,77 @@ enum PromptMode: String {
     case scroll, duration
 }
 
+private enum PromptBackground: String, CaseIterable {
+    case light, medium, dark, outline
+
+    var title: String {
+        switch self {
+        case .light: "Light shade"
+        case .medium: "Medium shade"
+        case .dark: "Dark shade"
+        case .outline: "Outline only"
+        }
+    }
+
+    var opacity: Double {
+        switch self {
+        case .light: 0.22
+        case .medium: 0.48
+        case .dark: 0.80
+        case .outline: 0
+        }
+    }
+}
+
+// Drawing the white face over the stroked glyph keeps the border outside the
+// letter. A single centered stroke eats into narrow stems at small text sizes.
+private final class PromptLabel: UILabel {
+    private var whiteFace: UILabel?
+
+    func configure(text: String, background: PromptBackground, points: Double) {
+        let readerFont = UIFontMetrics(forTextStyle: .title2).scaledFont(
+            for: .systemFont(ofSize: CGFloat(points), weight: .semibold), compatibleWith: traitCollection)
+        font = readerFont
+        var attributes: [NSAttributedString.Key: Any] = [.font: readerFont, .foregroundColor: UIColor.white]
+        if background == .outline {
+            let face = whiteFace ?? UILabel()
+            face.numberOfLines = numberOfLines
+            face.lineBreakMode = lineBreakMode
+            face.isAccessibilityElement = false
+            face.attributedText = NSAttributedString(string: text, attributes: attributes)
+            if whiteFace == nil {
+                whiteFace = face
+                addSubview(face)
+            }
+            face.frame = bounds
+            attributes[.strokeWidth] = -8.0
+            attributes[.strokeColor] = UIColor.black
+        } else {
+            whiteFace?.removeFromSuperview()
+            whiteFace = nil
+            let shadow = NSShadow()
+            shadow.shadowColor = UIColor.black.withAlphaComponent(0.85)
+            shadow.shadowBlurRadius = 2
+            shadow.shadowOffset = CGSize(width: 0, height: 1)
+            attributes[.shadow] = shadow
+        }
+        attributedText = NSAttributedString(string: text, attributes: attributes)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        whiteFace?.frame = bounds
+    }
+}
+
 private enum PromptKey {
     static let enabled = "teleprompter.enabled"
     static let script = "teleprompter.script"
     static let mode = "teleprompter.mode"
     static let seconds = "teleprompter.seconds"
+    static let background = "teleprompter.background"
+    static let textSize = "teleprompter.textSize"
+    static let defaultSize = 24.0
 }
 
 struct TeleprompterSettingsLabel: View {
@@ -30,6 +96,8 @@ struct TeleprompterSettings: View {
     @AppStorage(PromptKey.script) private var script = ""
     @AppStorage(PromptKey.mode) private var mode = PromptMode.scroll
     @AppStorage(PromptKey.seconds) private var seconds = 60
+    @AppStorage(PromptKey.background) private var background = PromptBackground.light
+    @AppStorage(PromptKey.textSize) private var textSize = PromptKey.defaultSize
     @State private var editingTime = false
 
     var body: some View {
@@ -81,12 +149,52 @@ struct TeleprompterSettings: View {
                         }
                     }
             }
+            Section("Appearance") {
+                Picker("Background", selection: $background) {
+                    ForEach(PromptBackground.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.pickerStyle(.menu).accessibilityIdentifier("prompt.background")
+                VStack(spacing: 8) {
+                    LabeledContent("Text size") {
+                        Text("\(Int(textSize)) pt").monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Slider(value: $textSize, in: 16...48, step: 2)
+                        .accessibilityLabel("Text size").accessibilityValue("\(Int(textSize)) points")
+                        .accessibilityIdentifier("prompt.textSize")
+                }.padding(.vertical, 3)
+                PromptSample(text: String(script.prefix(120)).split(whereSeparator: { $0.isNewline }).first.map(String.init) ?? "Read at your own pace.",
+                             background: background, points: textSize)
+                    .frame(height: 80).padding(.horizontal, 12)
+                    .background(.black.opacity(background.opacity), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(8)
+                    .background(LinearGradient(colors: [Color(white: 0.26), Color(white: 0.92)],
+                                               startPoint: .leading, endPoint: .trailing))
+                    .listRowInsets(EdgeInsets())
+                    .accessibilityHidden(true)
+            }
         }
+        .accessibilityIdentifier("prompt.settings")
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Teleprompter").navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .confirmationAction) {
             Button("Done", action: close).accessibilityIdentifier("prompt.done")
         } }
+    }
+}
+
+private struct PromptSample: UIViewRepresentable {
+    let text: String
+    let background: PromptBackground
+    let points: Double
+
+    func makeUIView(context: Context) -> PromptLabel {
+        let label = PromptLabel()
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
+    func updateUIView(_ label: PromptLabel, context: Context) {
+        label.configure(text: text, background: background, points: points)
     }
 }
 
@@ -110,14 +218,16 @@ struct CameraTeleprompter: View {
     @AppStorage(PromptKey.script) private var script = ""
     @AppStorage(PromptKey.mode) private var mode = PromptMode.scroll
     @AppStorage(PromptKey.seconds) private var seconds = 60
+    @AppStorage(PromptKey.background) private var background = PromptBackground.light
+    @AppStorage(PromptKey.textSize) private var textSize = PromptKey.defaultSize
 
     var body: some View {
         if enabled && !script.isEmpty && !script.allSatisfy(\.isWhitespace) {
-            PromptReader(script: script, timed: mode == .duration, seconds: seconds,
+            PromptReader(script: script, background: background, points: textSize, timed: mode == .duration, seconds: seconds,
                          running: recording && phase == .active, position: position)
                 .id(position.take)
                 .frame(maxWidth: 520, maxHeight: 142)
-                .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 14))
+                .background(.black.opacity(background.opacity), in: RoundedRectangle(cornerRadius: 14))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
                 .padding(.vertical, 4)
         }
@@ -126,6 +236,8 @@ struct CameraTeleprompter: View {
 
 private struct PromptReader: UIViewRepresentable {
     let script: String
+    let background: PromptBackground
+    let points: Double
     let timed: Bool
     let seconds: Int
     let running: Bool
@@ -134,7 +246,7 @@ private struct PromptReader: UIViewRepresentable {
     func makeUIView(context: Context) -> PromptScrollView { PromptScrollView(position: position) }
 
     func updateUIView(_ view: PromptScrollView, context: Context) {
-        view.configure(script: script, timed: timed, seconds: seconds, running: running)
+        view.configure(script: script, background: background, points: points, timed: timed, seconds: seconds, running: running)
     }
 
     static func dismantleUIView(_ view: PromptScrollView, coordinator: ()) { view.stopClock() }
@@ -142,7 +254,9 @@ private struct PromptReader: UIViewRepresentable {
 
 private final class PromptScrollView: UIScrollView, UIScrollViewDelegate {
     private let position: TeleprompterPosition
-    private let label = UILabel()
+    private let label = PromptLabel()
+    private var background = PromptBackground.light
+    private var points = PromptKey.defaultSize
     private var automaticOffset: CGFloat = 0
     private var travel: CGFloat = 0
     private var laidOutSize = CGSize.zero
@@ -162,33 +276,31 @@ private final class PromptScrollView: UIScrollView, UIScrollViewDelegate {
         indicatorStyle = .white
         label.numberOfLines = 0
         label.textColor = .white
-        label.font = readerFont
         addSubview(label)
         isAccessibilityElement = true
         accessibilityIdentifier = "prompt.reader"
         accessibilityTraits = [.adjustable]
         accessibilityHint = "Swipe up or down to move through the script."
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: PromptScrollView, _) in
-            view.label.font = view.readerFont
-            view.laidOutSize = .zero
-            view.setNeedsLayout()
+            view.applyAppearance(to: view.label.text ?? "")
         }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private var readerFont: UIFont {
-        UIFontMetrics(forTextStyle: .title2).scaledFont(for: .systemFont(ofSize: 24, weight: .semibold),
-                                                         compatibleWith: traitCollection)
+    private func applyAppearance(to text: String) {
+        label.configure(text: text, background: background, points: points)
+        laidOutSize = .zero
+        setNeedsLayout()
     }
 
-    func configure(script: String, timed: Bool, seconds: Int, running: Bool) {
-        if label.text != script {
+    func configure(script: String, background: PromptBackground, points: Double, timed: Bool, seconds: Int, running: Bool) {
+        if label.text != script || self.background != background || self.points != points {
             if position.script != script { position.script = script; position.fraction = 0 }
-            label.text = script
+            self.background = background
+            self.points = points
+            applyAppearance(to: script)
             accessibilityLabel = script
-            laidOutSize = .zero
-            setNeedsLayout()
         }
         self.timed = timed
         self.seconds = max(1, seconds)
