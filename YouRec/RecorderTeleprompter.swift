@@ -75,6 +75,7 @@ private enum PromptKey {
     static let seconds = "teleprompter.seconds"
     static let background = "teleprompter.background"
     static let textSize = "teleprompter.textSize"
+    static let panelHeight = "teleprompter.panelHeight"
     static let defaultSize = 24.0
 }
 
@@ -220,17 +221,62 @@ struct CameraTeleprompter: View {
     @AppStorage(PromptKey.seconds) private var seconds = 60
     @AppStorage(PromptKey.background) private var background = PromptBackground.light
     @AppStorage(PromptKey.textSize) private var textSize = PromptKey.defaultSize
+    @AppStorage(PromptKey.panelHeight) private var preferredHeight = 186.0
+    @GestureState private var dragHeight: CGFloat = 0
 
     var body: some View {
         if enabled && !script.isEmpty && !script.allSatisfy(\.isWhitespace) {
-            PromptReader(script: script, background: background, points: textSize, timed: mode == .duration, seconds: seconds,
-                         running: recording && phase == .active, position: position)
-                .id(position.take)
-                .frame(maxWidth: 520, maxHeight: 142)
-                .background(.black.opacity(background.opacity), in: RoundedRectangle(cornerRadius: 14))
+            GeometryReader { slot in
+                let maximum = slot.size.height
+                let limits = min(116, maximum)...maximum
+                let start = clamped(preferredHeight, to: limits)
+                let height = clamped(start + dragHeight, to: limits)
+                let gripHeight = min(44, height / 2)
+                VStack(spacing: 0) {
+                    PromptReader(script: script, background: background, points: textSize, timed: mode == .duration, seconds: seconds,
+                                 running: recording && phase == .active, position: position)
+                        .id(position.take)
+                    resizeHandle(start: start, height: height, limits: limits)
+                        .frame(width: 84, height: gripHeight)
+                }
+                .frame(width: min(520, slot.size.width), height: height)
+                .background {
+                    RoundedRectangle(cornerRadius: 14).fill(.black.opacity(background.opacity))
+                        .padding(.bottom, gripHeight / 2)
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
-                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity)
+            }
+            .padding(.vertical, 4)
         }
+    }
+
+    private func clamped(_ height: CGFloat, to limits: ClosedRange<CGFloat>) -> CGFloat {
+        min(limits.upperBound, max(limits.lowerBound, height))
+    }
+
+    private func resizeHandle(start: CGFloat, height: CGFloat, limits: ClosedRange<CGFloat>) -> some View {
+        Capsule()
+            .fill(.white)
+            .frame(width: 40, height: 5)
+            .overlay { Capsule().strokeBorder(.black.opacity(0.75), lineWidth: 1) }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($dragHeight) { value, translation, _ in translation = value.translation.height }
+                .onEnded { value in preferredHeight = clamped(start + value.translation.height, to: limits) })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Teleprompter height")
+            .accessibilityValue("\(Int(height.rounded())) points")
+            .accessibilityHint("Drag up or down to resize the reading area.")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: preferredHeight = clamped(start + 32, to: limits)
+                case .decrement: preferredHeight = clamped(start - 32, to: limits)
+                @unknown default: break
+                }
+            }
+            .accessibilityIdentifier("prompt.resize")
     }
 }
 
@@ -312,9 +358,11 @@ private final class PromptScrollView: UIScrollView, UIScrollViewDelegate {
         super.layoutSubviews()
         guard bounds.width > 32, bounds.height > 0, laidOutSize != bounds.size else { return }
         let fraction = position.fraction
-        laidOutSize = bounds.size
         let width = bounds.width - 32
-        let height = ceil(label.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        // A vertical drag changes the viewport without rewrapping the script.
+        let height = laidOutSize.width == bounds.width ? label.bounds.height :
+            ceil(label.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        laidOutSize = bounds.size
         let line = ceil(label.font.lineHeight)
         let readingLine = max(0, min(18, (bounds.height - line) / 2))
         label.frame = CGRect(x: 16, y: readingLine, width: width, height: height)
@@ -378,7 +426,9 @@ private final class PromptScrollView: UIScrollView, UIScrollViewDelegate {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if travel > 0 { position.fraction = min(1, max(0, contentOffset.y / travel)) }
+        if travel > 0 && laidOutSize == bounds.size {
+            position.fraction = min(1, max(0, contentOffset.y / travel))
+        }
     }
 
     override var accessibilityValue: String? {

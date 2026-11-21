@@ -10655,6 +10655,74 @@ final class EditorUITests: XCTestCase {
         XCTAssertFalse(reader.exists)
     }
 
+    func testTeleprompterResizeHandleChangesHeightWithoutScrollingScript() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        let script = (1...80).map { "Reading line \($0)" }.joined(separator: "\n")
+        app.launchArguments = ["--recorder-controls-test", "-teleprompter.enabled", "YES",
+                               "-teleprompter.mode", "scroll", "-teleprompter.script", script.debugDescription]
+        app.launch()
+        dismissCameraNotification()
+        let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
+        let handle = app.descendants(matching: .any)["prompt.resize"].firstMatch
+        let shutter = app.buttons["recorder.record"]
+        XCTAssertTrue(handle.waitForExistence(timeout: 15))
+        func drag(_ element: XCUIElement, by distance: CGFloat) {
+            let from = element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            let y = min(app.frame.maxY - 12, max(app.frame.minY + 12, from.screenPoint.y + distance))
+            let to = from.withOffset(CGVector(dx: 0, dy: y - from.screenPoint.y))
+            from.press(forDuration: 0.1, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+
+        let originalHeight = reader.frame.height
+        drag(handle, by: -app.frame.height)
+        let compact = reader.frame
+        drag(reader, by: -35)
+        let readingPosition = try XCTUnwrap(reader.value as? String)
+        XCTAssertNotEqual(readingPosition, "0%")
+        XCTAssertEqual(reader.frame.height, compact.height, accuracy: 1)
+
+        drag(handle, by: 145)
+        let expanded = reader.frame
+        XCTAssertEqual(expanded.minY, compact.minY, accuracy: 1)
+        XCTAssertEqual(expanded.height, compact.height + 145, accuracy: 5)
+        XCTAssertEqual(reader.value as? String, readingPosition)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Expanded teleprompter"
+        shot.lifetime = .keepAlways
+        add(shot)
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(handle.waitForExistence(timeout: 15))
+        XCTAssertEqual(reader.frame.height, expanded.height, accuracy: 2)
+        drag(handle, by: app.frame.height)
+        let camera = app.buttons["recorder.camera"]
+        XCTAssertLessThanOrEqual(handle.frame.maxY, camera.frame.minY)
+        XCTAssertTrue(camera.isHittable && shutter.isHittable)
+        let maximum = reader.frame.height
+        XCUIDevice.shared.orientation = .landscapeRight
+        expectation(for: NSPredicate { _, _ in
+            app.frame.width > app.frame.height && handle.frame.maxY <= app.frame.height
+                && reader.frame.height < maximum
+        }, evaluatedWith: app)
+        waitForExpectations(timeout: 8)
+        XCTAssertLessThanOrEqual(handle.frame.maxY, camera.frame.minY)
+        handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCUIDevice.shared.orientation = .portrait
+        expectation(for: NSPredicate { _, _ in
+            app.frame.width < app.frame.height && abs(reader.frame.height - maximum) < 2
+        }, evaluatedWith: app)
+        waitForExpectations(timeout: 8)
+        shutter.tap()
+        XCTAssertTrue(app.buttons["Pause recording"].waitForExistence(timeout: 5))
+        drag(handle, by: originalHeight - reader.frame.height)
+        XCTAssertEqual(reader.frame.height, originalHeight, accuracy: 5)
+        shutter.tap()
+    }
+
     func testTeleprompterAppearancePersistsAndPreservesPosition() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
@@ -10712,7 +10780,7 @@ final class EditorUITests: XCTestCase {
         let script = (1...60).map { "Reading line \($0)" }.joined(separator: "\n")
         app.launchArguments = ["--recorder-controls-test", "-teleprompter.enabled", "YES",
                                "-teleprompter.script", script.debugDescription, "-teleprompter.mode", "duration",
-                               "-teleprompter.seconds", "35"]
+                               "-teleprompter.seconds", "35", "-teleprompter.panelHeight", "220"]
         app.launch()
         dismissCameraNotification()
         let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
