@@ -8,6 +8,7 @@ private let surface = Color(red: 0.09, green: 0.10, blue: 0.13)
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var remote = RemoteEditorServer()
     @StateObject private var store: ProjectStore
     init(projectDirectory: URL? = nil) {
         _store = StateObject(wrappedValue: ProjectStore(projectDirectory: projectDirectory))
@@ -61,7 +62,7 @@ struct ContentView: View {
                              insertionPosition: insertingRecording ? store.selected?.recordingInsertion : nil)
                 #endif
             } else if screen == 2, let project = store.selected {
-                EditorView(store: store, projectID: project.id, back: { screen = 1 }, recordHere: { position, site in
+                EditorView(store: store, remote: remote, projectID: project.id, back: { screen = 1 }, recordHere: { position, site in
                     camera.finishPausedTake()
                     guard store.update(project.id, { $0.beginRecordingInsertion(at: position, site: site) }) else { return }
                     insertionHasStarted = false; insertingRecording = true; screen = 0
@@ -449,6 +450,7 @@ struct ContentView: View {
             if (phase == .active || phase == .background) && !store.unsavedDrafts.isEmpty { store.retrySaves() }
             if phase == .background && camera.hasActiveTake { RecordingAppDelegate.protectPendingSave() }
             if phase == .background {
+                remote.stop()
                 wasBackgrounded = true
                 #if targetEnvironment(macCatalyst)
                 // A screen recording continues while the user works in the shared app.
@@ -476,6 +478,7 @@ struct ContentView: View {
         }
         .onChange(of: store.selectedID) { _, _ in camera.finishPausedTake() }
         .onChange(of: screen) { _, value in
+            if value != 2 { remote.stop(); remote.api.detach() }
             if value == 0 { if startupRecoveryComplete { camera.prepare() } } else { camera.suspend(forPlayback: true) }
         }
         .alert("YouRec", isPresented: Binding(get: { store.error != nil || camera.error != nil }, set: { if !$0 { store.error = nil; camera.error = nil } })) {

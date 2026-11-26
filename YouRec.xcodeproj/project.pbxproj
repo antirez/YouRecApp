@@ -44,6 +44,12 @@
 		B30000000000000000000001 /* TransitionRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B30000000000000000000101 /* TransitionRenderer.swift */; };
 		B30000000000000000000000 /* Transitions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B30000000000000000000100 /* Transitions.swift */; };
 		B20000000000000000000002 /* EditorTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000102 /* EditorTools.swift */; };
+		FE0926000000000000000001 /* RemoteEditorIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0926000000000000000101 /* RemoteEditorIdentity.swift */; };
+		FE0926000000000000000002 /* RemoteEditorServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0926000000000000000102 /* RemoteEditorServer.swift */; };
+		FE0926000000000000000003 /* RemoteEditorMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0926000000000000000103 /* RemoteEditorMedia.swift */; };
+		FE0926000000000000000004 /* RemoteEditorEdits.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0926000000000000000104 /* RemoteEditorEdits.swift */; };
+		FE0926000000000000000005 /* RemoteEditorAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0926000000000000000105 /* RemoteEditorAPI.swift */; };
+		FE0926000000000000000006 /* RemoteEditorPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0926000000000000000106 /* RemoteEditorPanel.swift */; };
 		C19300000000000000000001 /* CoverPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = C19300000000000000000101 /* CoverPicker.swift */; };
 		CE9600000000000000000001 /* DesktopRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE9600000000000000000101 /* DesktopRecorder.swift */; };
 		A52000000000000000000003 /* DesktopPiPFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A52000000000000000000004; };
@@ -234,6 +240,12 @@
 		B30000000000000000000101 /* TransitionRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/TransitionRenderer.swift; sourceTree = SOURCE_ROOT; };
 		B30000000000000000000100 /* Transitions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/Transitions.swift; sourceTree = SOURCE_ROOT; };
 		B20000000000000000000102 /* EditorTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/EditorTools.swift; sourceTree = SOURCE_ROOT; };
+		FE0926000000000000000101 /* RemoteEditorIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/RemoteEditorIdentity.swift; sourceTree = SOURCE_ROOT; };
+		FE0926000000000000000102 /* RemoteEditorServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/RemoteEditorServer.swift; sourceTree = SOURCE_ROOT; };
+		FE0926000000000000000103 /* RemoteEditorMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/RemoteEditorMedia.swift; sourceTree = SOURCE_ROOT; };
+		FE0926000000000000000104 /* RemoteEditorEdits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/RemoteEditorEdits.swift; sourceTree = SOURCE_ROOT; };
+		FE0926000000000000000105 /* RemoteEditorAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/RemoteEditorAPI.swift; sourceTree = SOURCE_ROOT; };
+		FE0926000000000000000106 /* RemoteEditorPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/RemoteEditorPanel.swift; sourceTree = SOURCE_ROOT; };
 		C19300000000000000000101 /* CoverPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/CoverPicker.swift; sourceTree = SOURCE_ROOT; };
 		CE9600000000000000000101 /* DesktopRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouRec/DesktopRecorder.swift; sourceTree = SOURCE_ROOT; };
 		A52000000000000000000004 /* DesktopPiPFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPiPFixture.swift; sourceTree = "<group>"; };
@@ -471,6 +483,12 @@
 				C00000000000000000000019 /* EditorTimeline.swift */,
 				C00F11900000000000000019 /* Filmstrip.swift */,
 				B20000000000000000000102 /* EditorTools.swift */,
+				FE0926000000000000000101 /* RemoteEditorIdentity.swift */,
+				FE0926000000000000000102 /* RemoteEditorServer.swift */,
+				FE0926000000000000000103 /* RemoteEditorMedia.swift */,
+				FE0926000000000000000104 /* RemoteEditorEdits.swift */,
+				FE0926000000000000000105 /* RemoteEditorAPI.swift */,
+				FE0926000000000000000106 /* RemoteEditorPanel.swift */,
 				C19300000000000000000101 /* CoverPicker.swift */,
 				CE9600000000000000000101 /* DesktopRecorder.swift */,
 				F19900000000000000000011 /* DesktopProjectLibrary.swift */,
@@ -810,6 +828,12 @@
 				D00000000000000000000019 /* EditorTimeline.swift in Sources */,
 				D00F11900000000000000019 /* Filmstrip.swift in Sources */,
 				B20000000000000000000002 /* EditorTools.swift in Sources */,
+				FE0926000000000000000001 /* RemoteEditorIdentity.swift in Sources */,
+				FE0926000000000000000002 /* RemoteEditorServer.swift in Sources */,
+				FE0926000000000000000003 /* RemoteEditorMedia.swift in Sources */,
+				FE0926000000000000000004 /* RemoteEditorEdits.swift in Sources */,
+				FE0926000000000000000005 /* RemoteEditorAPI.swift in Sources */,
+				FE0926000000000000000006 /* RemoteEditorPanel.swift in Sources */,
 				C19300000000000000000001 /* CoverPicker.swift in Sources */,
 				CE9600000000000000000001 /* DesktopRecorder.swift in Sources */,
 				F19900000000000000000001 /* DesktopProjectLibrary.swift in Sources */,
@@ -1031,7 +1055,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 211;
+				CURRENT_PROJECT_VERSION = 212;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = "$(SRCROOT)/ThirdParty/RNNoise/include";
@@ -1079,7 +1103,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 211;
+				CURRENT_PROJECT_VERSION = 212;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = "$(SRCROOT)/ThirdParty/RNNoise/include";

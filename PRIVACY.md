@@ -6,6 +6,10 @@ Effective November 13, 2026.
 
 YouRec uses the camera and microphone to record when you choose to record. On Mac, you can also choose a display or window in the system sharing picker to record its contents. Videos, audio, edits, bookmarks and subtitles are stored on your device. YouRec runs its audio filters, person detection and speech recognition on your device. The developer does not receive your recordings, voice, face information, transcripts or edits through the app.
 
+**Optional remote editing**
+
+In the editor, AI Server lets a computer you approve read and edit the open project and copies it creates. Over an encrypted local connection, that computer can request frames, short previews with audio, transcripts and editing information. Your choice of editing client determines whether it forwards that material to an AI provider. Disconnect in the editor to end access. Leaving the editor or putting YouRec in the background also ends the session.
+
 **Optional speech model download**
 
 If you choose automatic subtitles, YouRec downloads the speech model from Hugging Face and its file delivery providers. The request includes your IP address, the requested model files and standard connection information. The provider may log the request, including its time, approximate location and technical details, to deliver and secure the files, diagnose problems and measure downloads. YouRec sends no account identifier, recording or transcript with the request. After installation, transcription works offline. You can remove the model in Subtitles. [Hugging Face privacy policy](https://huggingface.co/privacy)

@@ -2026,6 +2026,11 @@ private final class TimelineDrawing: UIView {
     }
 }
 
+func editorTimestamp(_ time: EditTime) -> String {
+    let hundredths = Int((max(0, time.seconds) * 100).rounded())
+    return String(format: "%d:%02d.%02d", hundredths / 6000, hundredths / 100 % 60, hundredths % 100)
+}
+
 func editorTime(_ seconds: Double) -> String {
     let frames = Int((max(0, seconds.isFinite ? seconds : 0) * 30).rounded())
     return String(format: "%d:%02d.%02d", frames / 1800, frames / 30 % 60, Int((Double(frames % 30) / 30 * 100).rounded()))

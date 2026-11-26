@@ -2,6 +2,69 @@ import XCTest
 import ObjectiveC
 
 final class EditorUITests: XCTestCase {
+    // Paired with scripts/test-remote-editor.py: an actual HTTPS client on the Mac.
+    func testRemoteEditorFromComputer() throws {
+        guard ProcessInfo.processInfo.environment["YOUREC_AGENT_CLIENT_QA"] == "1" else {
+            throw XCTSkip("Run with the external editing client")
+        }
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        let library = UUID().uuidString
+        app.launchEnvironment["YOUREC_RECOVERY_TEST_RUN"] = library
+        XCTContext.runActivity(named: "Remote QA library " + library) { _ in }
+        let speech = ProcessInfo.processInfo.environment["YOUREC_AGENT_SPEECH_QA"] == "1"
+        app.launchArguments = ["--editor-preview", "--reset-ui-fixture", speech ? "--subtitle-speech-fixture" : "--subtitles-ui-fixture"]
+        app.launch()
+        let tools = app.buttons["Tools"].firstMatch
+        XCTAssertTrue(tools.waitForExistence(timeout: 40))
+        expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: tools)
+        waitForExpectations(timeout: 60)
+        tools.tap()
+        let server = app.buttons["tools.aiServer"]
+        for _ in 0..<8 where !server.isHittable { app.swipeUp() }
+        XCTAssertTrue(server.isHittable); server.tap()
+        app.buttons["remote.enable"].tap()
+        let copy = app.buttons["remote.copy"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 15), app.debugDescription)
+        #if targetEnvironment(simulator)
+        copy.tap()
+        #endif
+        app.buttons["Connection details"].firstMatch.tap()
+        let address = app.staticTexts["remote.address"].firstMatch.label
+        let pin = app.staticTexts["remote.fingerprint"].firstMatch.label
+        XCTContext.runActivity(named: "Remote client endpoint " + address + " " + pin) { _ in }
+        let decline = app.buttons["Decline"]
+        XCTAssertTrue(decline.waitForExistence(timeout: 90)); decline.tap()
+        let allow = app.buttons["remote.allow"].firstMatch
+        XCTAssertTrue(allow.waitForExistence(timeout: 45)); allow.tap()
+        XCTAssertTrue(app.buttons["AI Server connected"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Remote QA short"].waitForExistence(timeout: speech ? 210 : 90))
+        // The client seeks after it has compared the audition and committed frames.
+        let clock = app.staticTexts["editor.playhead"]
+        expectation(for: NSPredicate(format: "label CONTAINS '0:00.60'"), evaluatedWith: clock)
+        waitForExpectations(timeout: 160)
+        app.buttons["Undo"].tap()
+        expectation(for: NSPredicate(format: "label CONTAINS '0:03.15'"), evaluatedWith: clock)
+        waitForExpectations(timeout: 45)
+        app.buttons["Play"].firstMatch.tap()
+        expectation(for: NSPredicate { _, _ in
+            guard let seconds = Double(clock.label.components(separatedBy: ":").last ?? "") else { return false }
+            return seconds > 3.70
+        }, evaluatedWith: clock)
+        waitForExpectations(timeout: 8)
+        app.buttons["Pause playback"].firstMatch.tap()
+        // Leave the transport paused while the independent LAN client reads its
+        // high-resolution timestamp. Split must persist exactly that position.
+        Thread.sleep(forTimeInterval: 1.2)
+        app.buttons["Split"].firstMatch.tap()
+        expectation(for: NSPredicate(format: "label CONTAINS '0:01.20'"), evaluatedWith: clock)
+        waitForExpectations(timeout: 60)
+        app.buttons["AI Server connected"].tap()
+        app.buttons["Disconnect"].tap()
+        XCTAssertTrue(app.buttons["AI Server connected"].waitForNonExistence(timeout: 12))
+    }
+
     func testTabletTimelinePaletteAndTransport() throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("iPad workspace") }
         continueAfterFailure = false

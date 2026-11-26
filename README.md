@@ -26,6 +26,12 @@ Use **Text** to place a title on the picture and choose how long it stays on scr
   <a href="docs/screenshots/color-luts.webp"><img src="docs/screenshots/color-luts.webp" width="330" alt="Color LUTs editor showing the same coast frame, Before and After buttons, strength and highlights sliders, and look thumbnails."></a>
 </p>
 
+### Editing from a computer
+
+Open a project on the phone and choose **Tools → AI Server → Enable AI Server**. Tap **Copy instructions**, paste them into your editing agent on the same Wi-Fi, then tap **Allow** when the agent opens the API documentation. You can watch the timeline and undo an edit directly on the phone. Tap the connected indicator to disconnect.
+
+For example, ask the agent to duplicate an interview, find two passages about the same subject using the transcript, and assemble a 30-second vertical cut. The agent can inspect timestamped contact sheets and audition the cuts with sound before committing the edits. Transcription uses the same optional offline model as the Subtitles tool.
+
 ## Current build
 
 The recorder uses a full-screen camera preview with minimal overlaid controls.

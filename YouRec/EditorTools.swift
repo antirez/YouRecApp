@@ -31,6 +31,7 @@ struct ToolsPanel: View {
     let selectRange: () -> Void
     var edit: (ToolRegion) -> Void = { _ in }
     let manageFonts: () -> Void
+    var remoteSettings: () -> Void = {}
     let sidebar: Bool
     private let picture: [VideoTool] = [.crop, .color, .videoEffects, .stabilize, .mirror, .speed]
     private let speech: [VideoTool] = [.enhanceAudio, .subtitles, .pauses, .censorAudio]
@@ -98,6 +99,14 @@ struct ToolsPanel: View {
                         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
                 }.buttonStyle(.plain).accessibilityIdentifier("tools.settings.fonts")
                     .accessibilityHint("Import and remove fonts for text and subtitles.")
+                Button(action: remoteSettings) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "network").frame(width: 28)
+                        Text("AI Server").font(.subheadline.weight(.semibold))
+                        Spacer(); Image(systemName: "chevron.right").font(.caption)
+                    }.padding(.horizontal, 12).frame(minHeight: 48)
+                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+                }.buttonStyle(.plain).accessibilityIdentifier("tools.aiServer")
                 Text("Hold a setting for an explanation.")
                     .font(.caption).foregroundStyle(.secondary)
             }

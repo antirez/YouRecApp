@@ -3,11 +3,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 import ImageIO
 
-private func coverTimestamp(_ time: EditTime) -> String {
-    let hundredths = Int((time.seconds * 100).rounded())
-    return String(format: "%d:%02d.%02d", hundredths / 6000, hundredths / 100 % 60, hundredths % 100)
-}
-
 extension AVAssetImageGenerator {
     convenience init(editorAsset asset: AVAsset, composition: AVVideoComposition?) {
         self.init(asset: asset)
@@ -46,7 +41,7 @@ final class CoverPickerSource: Hashable {
         } else {
             scope = [EditInterval(.zero, timeline.duration)]; scopeLabel = "Whole project"
         }
-        rangeLabel = coverTimestamp(scope.map(\.start).min() ?? .zero) + " – " + coverTimestamp(scope.map(\.end).max() ?? .zero)
+        rangeLabel = editorTimestamp(scope.map(\.start).min() ?? .zero) + " – " + editorTimestamp(scope.map(\.end).max() ?? .zero)
         var picture = timeline.video.map(\.interval)
         // A Still transition can extend the outgoing picture beyond its clip.
         for join in timeline.transitions where join.settings.style == .still && join.outgoing != nil {
@@ -86,7 +81,7 @@ private struct CoverJPEG: Transferable {
         let separators = CharacterSet(charactersIn: "/:\\").union(.controlCharacters)
         let name = title.components(separatedBy: separators).filter { !$0.isEmpty }.joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let timestamp = coverTimestamp(time).replacingOccurrences(of: ":", with: "-")
+        let timestamp = editorTimestamp(time).replacingOccurrences(of: ":", with: "-")
         return Self(data: data as Data, filename: String((name.isEmpty ? "YouRec" : name).prefix(40)) + " - " + timestamp + ".jpg")
     }
 }
@@ -120,7 +115,7 @@ struct CoverPicker: View {
                     let minimum: CGFloat = typeSize.isAccessibilitySize ? 170 : (source.aspect < 1 ? 100 : 148)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: minimum), spacing: 10)], spacing: 15) {
                         ForEach(picks, id: \.self) { pick in
-                            let stamp = coverTimestamp(source.pool.time(of: pick))
+                            let stamp = editorTimestamp(source.pool.time(of: pick))
                             Button { selected = pick } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Color(white: 0.09).aspectRatio(source.aspect, contentMode: .fit)
@@ -252,7 +247,7 @@ private struct CoverDetail: View {
                     Button("Try again") { failed = false }.buttonStyle(.bordered)
                 }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
-        }.navigationTitle(coverTimestamp(time)).navigationBarTitleDisplayMode(.inline)
+        }.navigationTitle(editorTimestamp(time)).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { select(source.pool.randomAlternative(to: pick)) } label: {
