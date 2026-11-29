@@ -42,21 +42,26 @@ actor LogThumbnailSource {
 /// Profile constants: Apple Log Profile (2023), Apple Log 2 Profile (2025),
 /// cross-checked against ASWF OpenColorIO's Apple camera reference transforms.
 enum LogColor {
-    static func profile(_ pixel: CVPixelBuffer) -> LUTInput? {
-        if #available(iOS 17.2, macOS 14.2, *) {
-            guard let name = CVBufferCopyAttachment(pixel, kCVImageBufferLogTransferFunctionKey, nil) as? String else { return nil }
-            if #available(iOS 26, macOS 26, *), name == kCVImageBufferLogTransferFunction_AppleLog2 as String { return .appleLog2 }
-            if name == kCVImageBufferLogTransferFunction_AppleLog as String { return .appleLog }
+    // These are the values stored in movie metadata. Read them directly:
+    // optimized builds can hoist a weak-linked Core Video constant load
+    // outside an availability check when inspecting even an ordinary SDR clip.
+    private static let transferKey = "LogTransferFunction" as CFString
+    private static let appleLog = "com.apple.rec2020.apple-log"
+    private static let appleLog2 = "com.apple.apple-wide-gamut.apple-log"
+
+    private static func profile(named name: String?) -> LUTInput? {
+        switch name {
+        case appleLog: return .appleLog
+        case appleLog2: return .appleLog2
+        default: return nil
         }
-        return nil
+    }
+
+    static func profile(_ pixel: CVPixelBuffer) -> LUTInput? {
+        profile(named: CVBufferCopyAttachment(pixel, transferKey, nil) as? String)
     }
     static func profile(_ format: CMFormatDescription) -> LUTInput? {
-        if #available(iOS 17.2, macOS 14.2, *) {
-            guard let name = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_LogTransferFunction) as? String else { return nil }
-            if #available(iOS 26, macOS 26, *), name == kCVImageBufferLogTransferFunction_AppleLog2 as String { return .appleLog2 }
-            if name == kCVImageBufferLogTransferFunction_AppleLog as String { return .appleLog }
-        }
-        return nil
+        profile(named: CMFormatDescriptionGetExtension(format, extensionKey: transferKey) as? String)
     }
     static func decodeValue(_ x: Double) -> Double {
         x >= 47.28711236 * pow(0.01 + 0.05641088, 2)
@@ -208,15 +213,12 @@ enum LogColor {
         return displayReferred ? display(scene) : scene
     }
     static func tag(_ pixel: CVPixelBuffer, profile: LUTInput) {
-        if #available(iOS 17.2, macOS 14.2, *) {
-            var name = kCVImageBufferLogTransferFunction_AppleLog
-            if #available(iOS 26, macOS 26, *), profile == .appleLog2 { name = kCVImageBufferLogTransferFunction_AppleLog2 }
-            CVBufferSetAttachment(pixel, kCVImageBufferLogTransferFunctionKey, name, .shouldPropagate)
-            CVBufferRemoveAttachment(pixel, kCVImageBufferCGColorSpaceKey)
-            CVBufferRemoveAttachment(pixel, kCVImageBufferTransferFunctionKey)
-            if profile == .appleLog2 { CVBufferRemoveAttachment(pixel, kCVImageBufferColorPrimariesKey) }
-            else { CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate) }
-            CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
-        }
+        let name = profile == .appleLog2 ? appleLog2 : appleLog
+        CVBufferSetAttachment(pixel, transferKey, name as CFString, .shouldPropagate)
+        CVBufferRemoveAttachment(pixel, kCVImageBufferCGColorSpaceKey)
+        CVBufferRemoveAttachment(pixel, kCVImageBufferTransferFunctionKey)
+        if profile == .appleLog2 { CVBufferRemoveAttachment(pixel, kCVImageBufferColorPrimariesKey) }
+        else { CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate) }
+        CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
     }
 }

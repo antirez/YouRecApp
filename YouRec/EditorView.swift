@@ -97,7 +97,7 @@ private struct MoveOrigin {
 }
 
 private enum EditorToolsPage: Hashable, Identifiable {
-    case catalog, addVideo, range, fonts, cover(CoverPickerSource)
+    case catalog, addVideo, range, fonts, remote, cover(CoverPickerSource)
     var id: Self { self }
 }
 
@@ -106,6 +106,7 @@ struct EditorView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ScaledMetric(relativeTo: .title3) private var clipboardIconHeight: CGFloat = 24
     @ObservedObject var store: ProjectStore
+    @ObservedObject var remote: RemoteEditorServer
     let projectID: UUID
     let back: () -> Void
     var recordHere: (Double, VideoInsertionSite?) -> Void = { _, _ in }
@@ -220,6 +221,10 @@ struct EditorView: View {
                 }
             }
             .onAppear {
+                remote.api.attach(project.id, editor: editor, selection: { selectedTargets(self.project ?? project) },
+                                  canEdit: { toolRequest == nil && moveDraft == nil && effectRange == nil && !audioSheet && !exportSheet &&
+                                      !fullPreview && !effectsSheet && !addAudioSheet && pendingLink == nil && !editor.rendering },
+                                  announce: { feedback = $0 })
                 editor.restorePausedExport(project, folder: store.folder(project))
                 if editor.exportPaused { exportSheet = true }
             }
@@ -367,6 +372,8 @@ struct EditorView: View {
             rangeEditor(project, standalone: root)
         case .cover(let source):
             CoverPicker(source: source).toolbar { if root { closeToolsButton } }
+        case .remote:
+            RemoteEditorPanel(server: remote, store: store, project: project, close: { toolsSheet = nil })
         case .fonts:
             FontLibraryView().toolbar { if root { closeToolsButton } }
         }
@@ -405,7 +412,7 @@ struct EditorView: View {
             selectRange: { openToolsPage(.range) }, edit: { region in
                 resetPlayTap(); editor.pause()
                 openCatalogInspector(request(for: region, project: project), sidebar: sidebar)
-            }, manageFonts: { openToolsPage(.fonts) }, sidebar: sidebar)
+            }, manageFonts: { openToolsPage(.fonts) }, remoteSettings: { openToolsPage(.remote) }, sidebar: sidebar)
     }
 
     private func openCatalogInspector(_ request: ToolRequest, sidebar: Bool) {
@@ -574,6 +581,10 @@ struct EditorView: View {
             Button { if editor.rendering { confirmLeave = true } else { back() } } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }.accessibilityLabel("Back to projects")
             if !compact { Text(project.title).font(.subheadline.weight(.semibold)).lineLimit(1) }
             Spacer(minLength: 4)
+            if remote.peer != nil {
+                Button { openToolsPage(.remote) } label: { Label("Connected", systemImage: "network").font(.caption.weight(.semibold)).foregroundStyle(.mint).frame(minHeight: 44) }
+                    .accessibilityLabel("AI Server connected")
+            }
             if compact { fullPreviewButton(project).padding(.trailing,8) }
         }.foregroundStyle(.white).disabled(moveDraft != nil || effectRange != nil)
     }
@@ -767,7 +778,7 @@ struct EditorView: View {
     }
 
     private func timecode(_ seconds: Double, total: Bool = false) -> some View {
-        Text(editorTime(seconds)).font((usesTabletWorkspace ? Font.subheadline : .caption).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.75)
+        Text(editorTimestamp(EditTime(seconds))).font((usesTabletWorkspace ? Font.subheadline : .caption).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.75)
             .fixedSize(horizontal: dynamicTypeSize.isAccessibilitySize, vertical: true)
             .foregroundStyle(total ? .secondary : .primary)
             .accessibilityIdentifier(total ? "editor.duration" : "editor.playhead")
@@ -895,9 +906,10 @@ struct EditorView: View {
         guard selection != nil || !selectedItems.isEmpty else { selectionEffectRegions = []; return }
         let scope = selectedTargets(project)
         var seen = Set<String>()
+        let selected = scope.ids
         selectionEffectRegions = timelineRegions.filter { region in
-            let owners = region.tool.isAudioRange || region.tool == .volume ? scope.audio : scope.video
-            return owners.contains(region.clipID) && (scope.range.map { $0.intersection(EditInterval(region.range)) != nil } ?? true)
+            let includesClip = selected.contains(region.clipID) || region.placementParticipants?.isDisjoint(with: scope.video) == false
+            return includesClip && (scope.range.map { $0.intersection(EditInterval(region.range)) != nil } ?? true)
                 && seen.insert(region.tool.rawValue + region.effectID.uuidString).inserted
         }
     }
@@ -1446,9 +1458,9 @@ struct EditorView: View {
         feedback = redo ? "Redone" : "Undone"
     }
     private func split(_ project: Project, at pointerTime: Double? = nil, lane: TimelineLane? = nil) {
-        let time = pointerTime ?? editor.playhead
+        let time = pointerTime ?? editor.editPoint
         if let lane {
-            let point = EditTime(TimelineEditing.quantize(time))
+            let point = EditTime(time)
             guard lane.interval.start < point, point < lane.interval.end else { return }
         }
         if cutLayout.transition(at: time) != nil { feedback = "Remove the transition before splitting inside its overlap"; return }
@@ -1459,7 +1471,7 @@ struct EditorView: View {
                 ? "Shorten or remove the nearby transition before splitting here" : "Move at least one frame inside a clip"
             return
         }
-        guard commit(next, project: project, position: TimelineEditing.quantize(time), cut: .split) else { return }
+        guard commit(next, project: project, position: EditTime(time).seconds, cut: .split) else { return }
         clearSelection()
         feedback = "Split · Undo available"
         UISelectionFeedbackGenerator().selectionChanged()

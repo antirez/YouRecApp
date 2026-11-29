@@ -44,7 +44,9 @@ enum TimelineEditing {
 
     static func split(_ state: EditState, at time: Double, selectedItems: Set<UUID> = []) -> EditState {
         var result = state
-        let point = EditTime(quantize(time))
+        // Preserve the stopped media timestamp for sound and picture. Output
+        // frames follow the export cadence, which can differ from 30 fps.
+        let point = EditTime(time)
         if let join = state.layout.transition(at: time), time > join.range.lowerBound + 0.00001, time < join.range.upperBound - 0.00001 { return state }
         if !selectedItems.isEmpty {
             // An explicit lane selection can split detached audio or picture on

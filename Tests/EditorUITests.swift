@@ -2,6 +2,69 @@ import XCTest
 import ObjectiveC
 
 final class EditorUITests: XCTestCase {
+    // Paired with scripts/test-remote-editor.py: an actual HTTPS client on the Mac.
+    func testRemoteEditorFromComputer() throws {
+        guard ProcessInfo.processInfo.environment["YOUREC_AGENT_CLIENT_QA"] == "1" else {
+            throw XCTSkip("Run with the external editing client")
+        }
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        let library = UUID().uuidString
+        app.launchEnvironment["YOUREC_RECOVERY_TEST_RUN"] = library
+        XCTContext.runActivity(named: "Remote QA library " + library) { _ in }
+        let speech = ProcessInfo.processInfo.environment["YOUREC_AGENT_SPEECH_QA"] == "1"
+        app.launchArguments = ["--editor-preview", "--reset-ui-fixture", speech ? "--subtitle-speech-fixture" : "--subtitles-ui-fixture"]
+        app.launch()
+        let tools = app.buttons["Tools"].firstMatch
+        XCTAssertTrue(tools.waitForExistence(timeout: 40))
+        expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: tools)
+        waitForExpectations(timeout: 60)
+        tools.tap()
+        let server = app.buttons["tools.aiServer"]
+        for _ in 0..<8 where !server.isHittable { app.swipeUp() }
+        XCTAssertTrue(server.isHittable); server.tap()
+        app.buttons["remote.enable"].tap()
+        let copy = app.buttons["remote.copy"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 15), app.debugDescription)
+        #if targetEnvironment(simulator)
+        copy.tap()
+        #endif
+        app.buttons["Connection details"].firstMatch.tap()
+        let address = app.staticTexts["remote.address"].firstMatch.label
+        let pin = app.staticTexts["remote.fingerprint"].firstMatch.label
+        XCTContext.runActivity(named: "Remote client endpoint " + address + " " + pin) { _ in }
+        let decline = app.buttons["Decline"]
+        XCTAssertTrue(decline.waitForExistence(timeout: 90)); decline.tap()
+        let allow = app.buttons["remote.allow"].firstMatch
+        XCTAssertTrue(allow.waitForExistence(timeout: 45)); allow.tap()
+        XCTAssertTrue(app.buttons["AI Server connected"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Remote QA short"].waitForExistence(timeout: speech ? 210 : 90))
+        // The client seeks after it has compared the audition and committed frames.
+        let clock = app.staticTexts["editor.playhead"]
+        expectation(for: NSPredicate(format: "label CONTAINS '0:00.60'"), evaluatedWith: clock)
+        waitForExpectations(timeout: 160)
+        app.buttons["Undo"].tap()
+        expectation(for: NSPredicate(format: "label CONTAINS '0:03.15'"), evaluatedWith: clock)
+        waitForExpectations(timeout: 45)
+        app.buttons["Play"].firstMatch.tap()
+        expectation(for: NSPredicate { _, _ in
+            guard let seconds = Double(clock.label.components(separatedBy: ":").last ?? "") else { return false }
+            return seconds > 3.70
+        }, evaluatedWith: clock)
+        waitForExpectations(timeout: 8)
+        app.buttons["Pause playback"].firstMatch.tap()
+        // Leave the transport paused while the independent LAN client reads its
+        // high-resolution timestamp. Split must persist exactly that position.
+        Thread.sleep(forTimeInterval: 1.2)
+        app.buttons["Split"].firstMatch.tap()
+        expectation(for: NSPredicate(format: "label CONTAINS '0:01.20'"), evaluatedWith: clock)
+        waitForExpectations(timeout: 60)
+        app.buttons["AI Server connected"].tap()
+        app.buttons["Disconnect"].tap()
+        XCTAssertTrue(app.buttons["AI Server connected"].waitForNonExistence(timeout: 12))
+    }
+
     func testTabletTimelinePaletteAndTransport() throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("iPad workspace") }
         continueAfterFailure = false
@@ -856,7 +919,7 @@ final class EditorUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["recorder.colorNotice"].isHittable)
         let color = XCTAttachment(screenshot: app.screenshot())
         color.name = "Camera settings typography and segmented recording color"; color.lifetime = .keepAlways; add(color)
-        let projectHeader = app.staticTexts["This project"]
+        let projectHeader = app.descendants(matching: .any).matching(NSPredicate(format: "label ==[c] 'This project'")).firstMatch
         revealInViewport(projectHeader, scroll: list)
         XCTAssertTrue(projectHeader.isHittable, "Current project details remain available in camera settings")
         let mirror = app.switches["recorder.mirrorPreview"]
@@ -1433,6 +1496,20 @@ final class EditorUITests: XCTestCase {
             app.activate()
         } else { app.launch() }
         XCTAssertTrue(app.buttons["recorder.camera"].waitForExistence(timeout: 20))
+        let preview = app.descendants(matching: .any)["recorder.preview"].firstMatch
+        #if !targetEnvironment(simulator)
+        let record = app.buttons["recorder.record"]
+        expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: record)
+        waitForExpectations(timeout: 30)
+        func nativeAngle() -> Double? {
+            let report = preview.value as? String ?? ""
+            guard let marker = report.range(of: "; native angle: "),
+                  let value = report[marker.upperBound...].split(separator: ";").first else { return nil }
+            return Double(value)
+        }
+        let initialAngle = nativeAngle()
+        XCTAssertGreaterThanOrEqual(initialAngle ?? -1, 0)
+        #endif
         let turns: [UIDeviceOrientation] = [.landscapeLeft, .landscapeRight, .landscapeLeft, .portrait, .landscapeRight, .portrait]
         for (index, orientation) in turns.enumerated() {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -1456,11 +1533,13 @@ final class EditorUITests: XCTestCase {
                 return (size.width > size.height) == orientation.isLandscape
             }, evaluatedWith: app)
             waitForExpectations(timeout: 5)
-            let preview = app.descendants(matching: .any)["recorder.preview"].firstMatch
             let interface: UIInterfaceOrientation = orientation == .portrait ? .portrait :
                 orientation == .landscapeLeft ? .landscapeRight : .landscapeLeft
             XCTAssertTrue((preview.value as? String)?.contains("System turn \(interface.rawValue): 0 ms") == true,
                           "The actual window should accept the turn without animating the camera picture")
+            #if !targetEnvironment(simulator)
+            XCTAssertEqual(nativeAngle(), initialAngle, "Turning the preview must keep the live camera connection in the same orientation")
+            #endif
         }
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "Camera after turns"; shot.lifetime = .keepAlways; add(shot)
@@ -4924,6 +5003,8 @@ final class EditorUITests: XCTestCase {
         let magnet = app.descendants(matching: .any)["editor.snap"]
         if magnet.value as? String == "On" { magnet.tap() }
         lanes(1, 1)
+        let singleVideo = app.buttons["timeline.video.3"], singleAudio = app.buttons["timeline.audio.3"]
+        let videoHeight = singleVideo.frame.height, audioHeight = singleAudio.frame.height
         let from = timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.27))
         from.tap(); app.buttons["Move"].tap()
         let scale = (timeline.frame.width - 96) / 18
@@ -4939,7 +5020,22 @@ final class EditorUITests: XCTestCase {
             XCTAssertTrue(timeline.frame.contains(card.frame), "Visible card frame stays inside the timeline")
         } }
         app.buttons["Done"].tap(); ready(); lanes(2, 2)
-        shot("Committed overlap keeps both pictures")
+        XCTAssertEqual(singleVideo.frame.height, videoHeight, accuracy: 1)
+        XCTAssertEqual(singleAudio.frame.height, audioHeight, accuracy: 1)
+        XCTAssertEqual(singleAudio.frame.minY - singleVideo.frame.maxY, 2, accuracy: 1,
+                       "A short overlap elsewhere must never open a gutter between picture and waveform")
+        // At 4.5 s, the two AV pairs occupy four local rows. Tap the lower
+        // picture, then the upper waveform. A single click selects each linked pair.
+        let origin = timeline.coordinate(withNormalizedOffset: .zero)
+        let rowsTop = singleVideo.frame.minY - timeline.frame.minY - 2
+        let rowPitch = (videoHeight + audioHeight + 4) / 4
+        func tapOverlapRow(_ index: Int) {
+            origin.withOffset(CGVector(dx: 48 + 4.5 * scale, dy: rowsTop + (CGFloat(index) + 0.5) * rowPitch)).tap()
+        }
+        if moved.isSelected { app.buttons["editor.clearSelection"].tap() }
+        tapOverlapRow(2); XCTAssertTrue(moved.isSelected && app.buttons["timeline.audio.2"].isSelected)
+        tapOverlapRow(1); XCTAssertTrue(app.buttons["timeline.video.1"].isSelected && app.buttons["timeline.audio.1"].isSelected)
+        shot("Local overlap below the primary picture and waveform")
         XCTAssertEqual(app.staticTexts["editor.duration"].label, "0:18.00")
         app.buttons["Undo"].tap(); ready(); lanes(1, 1)
         app.buttons["Redo"].tap(); ready(); lanes(2, 2)
@@ -5296,7 +5392,8 @@ final class EditorUITests: XCTestCase {
         app.buttons["timeline.video.3"].tap()
         XCTAssertTrue(app.buttons["editor.clearSelection"].isHittable)
         openTimelinePlacement(in: app); XCTAssertTrue(layout.waitForExistence(timeout: 8)); app.buttons["Cancel"].tap()
-        app.buttons["Copy selection"].tap(); app.buttons["editor.clearSelection"].tap()
+        app.buttons["Copy selection"].tap()
+        XCTAssertFalse(app.buttons["editor.clearSelection"].exists, "Copy clears the selection")
         XCTAssertTrue(app.buttons["editor.paste"].isHittable)
         openTimelinePlacement(in: app); XCTAssertTrue(layout.waitForExistence(timeout: 8)); app.buttons["Cancel"].tap()
         seekTimeline(fraction: 0.1, in: app); XCTAssertFalse(chip.exists)
@@ -6642,6 +6739,32 @@ final class EditorUITests: XCTestCase {
         style.tap()
     }
 
+    func testPreviewFlashCutAndStillOnOrdinaryFootage() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--editor-preview", "--reset-ui-fixture", "--multiselect-fixture"]
+        app.launchEnvironment["YOUREC_RECOVERY_TEST_RUN"] = UUID().uuidString
+        app.launch()
+        XCTAssertTrue(app.buttons["Tools"].waitForExistence(timeout: 30))
+        app.buttons["Next change"].tap()
+        openTimelineTransition(in: app)
+        let play = app.buttons["transition.play"]
+        for style in ["flashCut", "still"] {
+            selectTransitionStyle(style, in: app)
+            expectation(for: NSPredicate(format: "exists == true AND enabled == true"), evaluatedWith: play)
+            waitForExpectations(timeout: 40)
+            let slider = app.sliders["Transition preview position"]
+            slider.adjust(toNormalizedSliderPosition: 0.05)
+            play.tap()
+            expectation(for: NSPredicate { _, _ in slider.normalizedSliderPosition > 0.65 }, evaluatedWith: slider)
+            waitForExpectations(timeout: 12)
+            slider.adjust(toNormalizedSliderPosition: 0.25)
+            XCTAssertFalse(app.buttons["Retry"].exists)
+        }
+        app.buttons["transition.apply"].tap()
+        XCTAssertTrue(app.buttons["Tools"].waitForExistence(timeout: 15))
+    }
+
     func testExpandedTransitionControlsAndAudioPersistence() throws {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launchArguments = ["--editor-preview", "--reset-ui-fixture"]; app.launch()
@@ -7224,6 +7347,32 @@ final class EditorUITests: XCTestCase {
         let confirm = app.buttons.matching(NSPredicate(format: "label == 'Add' OR label BEGINSWITH 'Add (' OR label == 'Choose' OR label == 'Done'")).firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
         confirm.tap()
+    }
+
+    // Seed the simulator's Photos library with three JPEGs before running.
+    func testAddThreePhotosAtPlayhead() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--editor-preview", "--reset-ui-fixture", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchEnvironment["YOUREC_RECOVERY_TEST_RUN"] = UUID().uuidString
+        app.launch()
+        let tools = app.buttons["Tools"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 30))
+        let duration = app.staticTexts["editor.duration"]
+        XCTAssertEqual(duration.label, "0:18.00")
+        tools.tap()
+        app.buttons["tools.addVideo"].tap()
+        app.buttons["From Photos"].tap()
+        let photos = app.images.matching(identifier: "PXGGridLayout-Info").matching(NSPredicate(format: "label BEGINSWITH[c] 'Photo,'"))
+        guard photos.element(boundBy: 2).waitForExistence(timeout: 12) else { throw XCTSkip("Needs three seeded JPEGs") }
+        for index in [2, 0, 1] {
+            photos.element(boundBy: index).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        confirmPhotoVideos(in: app)
+        expectation(for: NSPredicate(format: "label == '0:27.00'"), evaluatedWith: duration)
+        waitForExpectations(timeout: 60)
+        app.buttons["Undo"].tap()
+        XCTAssertEqual(duration.label, "0:18.00")
     }
 
     func testAddVideoFromPhotosAtPlayheadAndUndo() throws {
@@ -9201,6 +9350,33 @@ final class EditorUITests: XCTestCase {
         app.buttons["effect.text"].firstMatch.tap()
         XCTAssertTrue(app.buttons["tool.remove"].waitForExistence(timeout: 10)); app.buttons["tool.cancel"].tap()
     }
+    func testSpeedEndpointsAndIndependentSound() throws {
+        let app = animationFixture([])
+        openTool("speed", in: app)
+        app.buttons["10×"].tap()
+        XCTAssertEqual(app.staticTexts["tool.speed.percent"].label, "1000%")
+        waitForTool(app); app.buttons["tool.apply"].tap()
+        XCTAssertEqual(app.staticTexts["editor.duration"].label, "0:01.80")
+        app.buttons["Undo"].tap()
+        let audio = app.buttons["timeline.audio.1"]
+        audio.tap(); app.buttons["Unlink"].tap(); app.buttons["editor.clearSelection"].tap()
+        audio.tap()
+        openTool("speed", in: app)
+        app.sliders["tool.speed.slider"].adjust(toNormalizedSliderPosition: 0.75)
+        app.buttons["tool.speed.preset.5"].tap()
+        app.buttons["Increment"].tap()
+        XCTAssertEqual(app.staticTexts["tool.speed.percent"].label, "6%")
+        app.buttons["Decrement"].tap()
+        XCTAssertEqual(app.staticTexts["tool.speed.percent"].label, "5%")
+        waitForTool(app); app.buttons["tool.apply"].tap()
+        XCTAssertEqual(app.staticTexts["editor.duration"].label, "6:00.00")
+        if app.buttons["editor.clearSelection"].exists { app.buttons["editor.clearSelection"].tap() }
+        app.buttons["effect.speed"].tap()
+        waitForTool(app)
+        XCTAssertEqual(app.staticTexts["tool.speed.percent"].label, "5%")
+        app.buttons["tool.remove"].tap()
+        XCTAssertEqual(app.staticTexts["editor.duration"].label, "0:18.00")
+    }
     func testToolsSpeedColorPausesAndLandscape() throws {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launchArguments = ["--editor-preview", "--reset-ui-fixture"]; app.launch()
@@ -9496,6 +9672,62 @@ final class EditorUITests: XCTestCase {
         XCTAssertEqual(gain.value as? String, adjusted)
     }
 
+    func testFlipCameraAcceptsOffCenterTaps() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchArguments = ["--recorder-controls-test", "--recording-safety-clock"]
+        app.launch()
+        let flip = app.buttons["recorder.flip"], lens = app.buttons["recorder.camera"]
+        let record = app.buttons["recorder.record"]
+        XCTAssertTrue(flip.waitForExistence(timeout: 25))
+        func waitFor(_ element: XCUIElement, _ predicate: NSPredicate) {
+            expectation(for: predicate, evaluatedWith: element)
+            waitForExpectations(timeout: 12)
+        }
+        func flipOnce(x: CGFloat, y: CGFloat) throws {
+            waitFor(flip, NSPredicate(format: "enabled == true"))
+            let previous = try XCTUnwrap(lens.value as? String)
+            let nextSide = previous.hasPrefix("Front") ? "Rear" : "Front"
+            XCTAssertFalse(flip.frame.intersects(lens.frame))
+            flip.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)).tap()
+            waitFor(lens, NSPredicate(format: "value BEGINSWITH %@ AND enabled == true", nextSide))
+        }
+        try flipOnce(x: 0.12, y: 0.18)
+        try flipOnce(x: 0.88, y: 0.82)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitFor(app, NSPredicate { _, _ in app.frame.width > app.frame.height })
+        try flipOnce(x: 0.88, y: 0.18)
+        try flipOnce(x: 0.12, y: 0.82)
+        useEmptyRecordingProject(in: app)
+        record.tap()
+        waitFor(record, NSPredicate(format: "label == 'Stop recording'"))
+        try flipOnce(x: 0.12, y: 0.5)
+        try flipOnce(x: 0.88, y: 0.5)
+        XCTAssertEqual(record.label, "Stop recording")
+        record.tap()
+        waitFor(record, NSPredicate(format: "label == 'Record into this project' AND enabled == true"))
+    }
+
+    func testDualSwapAcceptsOffCenterTaps() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--recorder-controls-test"]
+        app.launch()
+        XCTAssertTrue(app.buttons["recorder.settings"].waitForExistence(timeout: 25))
+        setDualMode(true, in: app)
+        let swap = app.buttons["recorder.dualSwap"]
+        XCTAssertTrue(swap.waitForExistence(timeout: 15))
+        let original = try XCTUnwrap(swap.value as? String)
+        swap.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.18)).tap()
+        XCTAssertEqual(swap.value as? String, original == "Original order" ? "Reversed order" : "Original order")
+        swap.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.82)).tap()
+        XCTAssertEqual(swap.value as? String, original)
+        setDualMode(false, in: app)
+    }
+
     func testFlipRemembersBothSides() throws {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launchArguments = ["--recorder-controls-test"]; app.launch()
@@ -9701,10 +9933,7 @@ final class EditorUITests: XCTestCase {
 
     private func zoomTimePicker(in app: XCUIApplication) -> XCUIElement {
         let picker = app.descendants(matching: .any).matching(identifier: "recorder.transition").firstMatch
-        for _ in 0..<6 {
-            if picker.exists && picker.isHittable { break }
-            app.swipeUp()
-        }
+        revealInViewport(picker, scroll: app.descendants(matching: .any)["recorder.settingsControls"].firstMatch)
         return picker
     }
 
@@ -10095,9 +10324,17 @@ final class EditorUITests: XCTestCase {
         let app = XCUIApplication(); app.launchArguments = ["--recorder-controls-test"]; app.launch()
         XCTAssertTrue(app.buttons["recorder.settings"].waitForExistence(timeout: 10))
         openMoreCameraSettings(in: app)
-        zoomTimePicker(in: app).tap(); app.buttons["5 seconds"].tap(); app.buttons["recorder.settingsDone"].tap()
-        app.buttons["recorder.zoom"].tap()
-        let duration = app.otherElements["recorder.zoom.duration"]
+        let close = app.buttons["recorder.settingsDone"], zoom = app.buttons["recorder.zoom"]
+        func dismissSettings() {
+            close.tap()
+            XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+            expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: zoom)
+            waitForExpectations(timeout: 5)
+        }
+        zoomTimePicker(in: app).tap(); app.buttons["5 seconds"].tap(); dismissSettings()
+        zoom.tap()
+        let duration = app.descendants(matching: .any).matching(identifier: "recorder.zoom.duration").firstMatch
+        XCTAssertTrue(duration.waitForExistence(timeout: 5))
         XCTAssertTrue(duration.isHittable)
         func drag(_ points: CGFloat) {
             let start = duration.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
@@ -10113,7 +10350,7 @@ final class EditorUITests: XCTestCase {
         XCTAssertEqual(duration.value as? String, "6 seconds")
         openMoreCameraSettings(in: app)
         XCTAssertEqual(zoomTimePicker(in: app).value as? String, "6 seconds")
-        zoomTimePicker(in: app).tap(); app.buttons["Instant"].tap(); app.buttons["recorder.settingsDone"].tap()
+        zoomTimePicker(in: app).tap(); app.buttons["Instant"].tap(); dismissSettings()
         XCTAssertTrue(duration.isHittable, "Zero duration stays adjustable")
         drag(29); XCTAssertEqual(duration.value as? String, "Instant")
         drag(-29); XCTAssertEqual(duration.value as? String, "1 second")
@@ -10432,6 +10669,227 @@ final class EditorUITests: XCTestCase {
         XCTAssertTrue(app.buttons["recorder.settings"].waitForExistence(timeout: 15))
     }
     #endif
+
+    #if targetEnvironment(simulator)
+    func testTeleprompterSettingsAndManualScrolling() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchArguments = ["--recorder-controls-test"]
+        app.launch()
+        func openPrompt() {
+            openMoreCameraSettings(in: app)
+            let entry = app.buttons["recorder.teleprompter"]
+            revealInViewport(entry, scroll: app.collectionViews["recorder.settingsControls"])
+            entry.tap()
+        }
+        openPrompt()
+        let enabled = app.switches["prompt.enabled"]
+        if enabled.value as? String != "1" { enabled.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap() }
+        app.buttons["Duration"].tap()
+        app.buttons.containing(.staticText, identifier: "Reading time").firstMatch.tap()
+        XCTAssertEqual(app.pickerWheels.count, 2)
+        app.pickerWheels.element(boundBy: 1).adjust(toPickerWheelValue: "15 sec")
+        app.buttons["Scroll"].tap()
+        let editor = app.textViews["prompt.script"]
+        if !(editor.value as? String ?? "").contains("Read the first line.") {
+            editor.tap()
+            editor.typeText("Read the first line.\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen.")
+        }
+        app.buttons["prompt.done"].tap()
+        let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
+        XCTAssertTrue(reader.waitForExistence(timeout: 5))
+        reader.swipeUp()
+        XCTAssertNotEqual(reader.value as? String, "0%")
+        XCUIDevice.shared.orientation = .landscapeRight
+        XCTAssertTrue(reader.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(reader.frame.height, 55)
+        XCTAssertNotEqual(reader.value as? String, "0%")
+        XCTAssertTrue(app.buttons["recorder.record"].isHittable)
+        XCUIDevice.shared.orientation = .portrait
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        XCTAssertTrue(reader.label.contains("Read the first line."))
+        openPrompt()
+        enabled.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        app.buttons["prompt.done"].tap()
+        XCTAssertFalse(reader.exists)
+    }
+
+    func testTeleprompterResizeHandleChangesHeightWithoutScrollingScript() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        let script = (1...80).map { "Reading line \($0)" }.joined(separator: "\n")
+        app.launchArguments = ["--recorder-controls-test", "-teleprompter.enabled", "YES",
+                               "-teleprompter.mode", "scroll", "-teleprompter.script", script.debugDescription]
+        app.launch()
+        dismissCameraNotification()
+        let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
+        let handle = app.descendants(matching: .any)["prompt.resize"].firstMatch
+        let shutter = app.buttons["recorder.record"]
+        XCTAssertTrue(handle.waitForExistence(timeout: 15))
+        func drag(_ element: XCUIElement, by distance: CGFloat) {
+            let from = element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            let y = min(app.frame.maxY - 12, max(app.frame.minY + 12, from.screenPoint.y + distance))
+            let to = from.withOffset(CGVector(dx: 0, dy: y - from.screenPoint.y))
+            from.press(forDuration: 0.1, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+
+        let originalHeight = reader.frame.height
+        drag(handle, by: -app.frame.height)
+        let compact = reader.frame
+        drag(reader, by: -35)
+        let readingPosition = try XCTUnwrap(reader.value as? String)
+        XCTAssertNotEqual(readingPosition, "0%")
+        XCTAssertEqual(reader.frame.height, compact.height, accuracy: 1)
+
+        drag(handle, by: 145)
+        let expanded = reader.frame
+        XCTAssertEqual(expanded.minY, compact.minY, accuracy: 1)
+        XCTAssertEqual(expanded.height, compact.height + 145, accuracy: 5)
+        XCTAssertEqual(reader.value as? String, readingPosition)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Expanded teleprompter"
+        shot.lifetime = .keepAlways
+        add(shot)
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(handle.waitForExistence(timeout: 15))
+        XCTAssertEqual(reader.frame.height, expanded.height, accuracy: 2)
+        drag(handle, by: app.frame.height)
+        let camera = app.buttons["recorder.camera"]
+        XCTAssertLessThanOrEqual(handle.frame.maxY, camera.frame.minY)
+        XCTAssertTrue(camera.isHittable && shutter.isHittable)
+        let maximum = reader.frame.height
+        XCUIDevice.shared.orientation = .landscapeRight
+        expectation(for: NSPredicate { _, _ in
+            app.frame.width > app.frame.height && handle.frame.maxY <= app.frame.height
+                && reader.frame.height < maximum
+        }, evaluatedWith: app)
+        waitForExpectations(timeout: 8)
+        XCTAssertLessThanOrEqual(handle.frame.maxY, camera.frame.minY)
+        handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCUIDevice.shared.orientation = .portrait
+        expectation(for: NSPredicate { _, _ in
+            app.frame.width < app.frame.height && abs(reader.frame.height - maximum) < 2
+        }, evaluatedWith: app)
+        waitForExpectations(timeout: 8)
+        shutter.tap()
+        XCTAssertTrue(app.buttons["Pause recording"].waitForExistence(timeout: 5))
+        drag(handle, by: originalHeight - reader.frame.height)
+        XCTAssertEqual(reader.frame.height, originalHeight, accuracy: 5)
+        shutter.tap()
+    }
+
+    func testTeleprompterAppearancePersistsAndPreservesPosition() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        let script = (1...32).map { "Line \($0). Read at your own pace." }.joined(separator: "\n")
+        app.launchArguments = ["--recorder-controls-test", "-teleprompter.enabled", "YES",
+                               "-teleprompter.mode", "scroll", "-teleprompter.script", script.debugDescription]
+        let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
+        let background = app.buttons["prompt.background"]
+        let slider = app.sliders["prompt.textSize"]
+        func openAppearance() {
+            openMoreCameraSettings(in: app)
+            let entry = app.buttons["recorder.teleprompter"]
+            revealInViewport(entry, scroll: app.collectionViews["recorder.settingsControls"])
+            entry.tap()
+            revealInViewport(slider, scroll: app.collectionViews["prompt.settings"])
+        }
+        func select(_ title: String) {
+            background.tap()
+            app.buttons[title].firstMatch.tap()
+        }
+        app.launch()
+        XCTAssertTrue(reader.waitForExistence(timeout: 15))
+        let bottom = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        let top = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2))
+        bottom.press(forDuration: 0.1, thenDragTo: top, withVelocity: .slow, thenHoldForDuration: 0.4)
+        let before = try XCTUnwrap(reader.value as? String)
+        XCTAssertNotEqual(before, "0%")
+        openAppearance()
+        for title in ["Light shade", "Medium shade", "Dark shade", "Outline only"] {
+            select(title)
+            XCTAssertTrue(background.label.contains(title) || (background.value as? String) == title)
+        }
+        slider.adjust(toNormalizedSliderPosition: 0.75)
+        let size = try XCTUnwrap(slider.value as? String)
+        XCTAssertGreaterThan(try XCTUnwrap(Int(size.split(separator: " ")[0])), 24)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Outlined teleprompter appearance"
+        shot.lifetime = .keepAlways
+        add(shot)
+        app.buttons["prompt.done"].tap()
+        XCTAssertEqual(reader.value as? String, before)
+        app.terminate()
+        app.launch()
+        openAppearance()
+        XCTAssertTrue(background.label.contains("Outline only") || (background.value as? String) == "Outline only")
+        XCTAssertEqual(slider.value as? String, size)
+    }
+    #endif
+
+    func testTimedTeleprompterSeeksAtOriginalRateAndPausesWithRecording() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        let script = (1...60).map { "Reading line \($0)" }.joined(separator: "\n")
+        app.launchArguments = ["--recorder-controls-test", "-teleprompter.enabled", "YES",
+                               "-teleprompter.script", script.debugDescription, "-teleprompter.mode", "duration",
+                               "-teleprompter.seconds", "35", "-teleprompter.panelHeight", "220"]
+        app.launch()
+        dismissCameraNotification()
+        let reader = app.descendants(matching: .any)["prompt.reader"].firstMatch
+        let record = app.buttons["recorder.record"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 15))
+        XCTAssertEqual(reader.label, script)
+        func percent() throws -> Int {
+            let value = try XCTUnwrap(reader.value as? String)
+            return try XCTUnwrap(Int(value.dropLast()))
+        }
+        func secondsPerPercent() throws -> Double {
+            let start = try percent()
+            let clock = Date()
+            Thread.sleep(forTimeInterval: 2)
+            let delta = try percent() - start
+            XCTAssertGreaterThan(delta, 0)
+            return -clock.timeIntervalSinceNow / Double(max(1, delta))
+        }
+        XCTAssertEqual(try percent(), 0)
+        expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: record)
+        waitForExpectations(timeout: 20)
+        record.tap()
+        XCTAssertTrue(app.buttons["Pause recording"].waitForExistence(timeout: 12))
+        XCTAssertEqual(try secondsPerPercent(), 0.35, accuracy: 0.10)
+        let preview = XCTAttachment(screenshot: app.screenshot())
+        preview.name = "Teleprompter during recording"
+        preview.lifetime = .keepAlways
+        add(preview)
+        let nearBottom = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+        let nearTop = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15))
+        let beforeDrag = try percent()
+        nearBottom.press(forDuration: 0.1, thenDragTo: nearTop, withVelocity: .slow, thenHoldForDuration: 0.2)
+        XCTAssertGreaterThan(try percent(), beforeDrag + 3)
+        XCTAssertEqual(try secondsPerPercent(), 0.35, accuracy: 0.10)
+        app.buttons["Pause recording"].tap()
+        XCTAssertTrue(app.buttons["Resume recording"].waitForExistence(timeout: 12))
+        let paused = try percent()
+        Thread.sleep(forTimeInterval: 1.1)
+        XCTAssertEqual(try percent(), paused)
+        record.tap()
+        XCTAssertTrue(app.buttons["Pause recording"].waitForExistence(timeout: 12))
+        XCTAssertEqual(try secondsPerPercent(), 0.35, accuracy: 0.10)
+        record.tap()
+        expectation(for: NSPredicate(format: "value == '0%'"), evaluatedWith: reader)
+        waitForExpectations(timeout: 12)
+    }
 
     func testCameraAudioPlaybackPreferencePersists() throws {
         continueAfterFailure = false

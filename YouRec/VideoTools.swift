@@ -123,6 +123,14 @@ struct SourceInterval: Codable, Equatable, Sendable {
     func contains(_ source: Double) -> Bool { start <= source && source < end }
 }
 struct SpeedSettings: Codable, Equatable, Sendable {
+    static let rates = 0.05...10.0
+    // AVFoundation's pitch-preserving spectral renderer supports this combined
+    // range when Speed is stacked with Step Printing or Undercranking.
+    static let playbackRates = (1.0 / 32)...32.0
+    var valid: Bool { Self.rates.contains(rate) }
+    static func playbackRate(_ value: Double) -> Double {
+        min(playbackRates.upperBound, max(playbackRates.lowerBound, value))
+    }
     var id = UUID()
     var rate = 1.0
 }
@@ -401,7 +409,10 @@ struct PauseSettings: Codable, Equatable, Sendable {
 }
 
 extension TimelineClip {
-    var rate: Double { min(6,max(0.125,(speed?.rate ?? 1) * sequenceRate)) }
+    var rate: Double { rate(at: start) }
+    func rate(at sourceTime: Double) -> Double {
+        SpeedSettings.playbackRate((speed?.rate ?? 1) * sequenceRate(at: sourceTime))
+    }
     var sourceDuration: Double { max(0, end - start) }
     var keptIntervals: [SourceInterval] {
         var result: [SourceInterval] = [], cursor = start
@@ -608,6 +619,7 @@ struct ToolRegion: Identifiable {
     let clipID: UUID
     let range: ClosedRange<Double>
     let label: String
+    var placementParticipants: Set<UUID>?
 }
 extension EditState {
     /// Source-local recipes render each clip. Their persisted ID identifies the application.
@@ -687,6 +699,20 @@ extension EditState {
 
     func request(for region: ToolRegion, selection: TimelineSelection = TimelineSelection(), openingBadge: Bool = false) -> ToolRequest {
         if region.tool == .subtitles { return ToolRequest(tool: .subtitles, range: 0...duration, scopeTitle: "Project subtitles", effectID: region.effectID) }
+        if region.tool == .speed {
+            let idsInSelection = selection.ids
+            let selected = idsInSelection.isEmpty ? [] : toolRegions.filter {
+                $0.tool == .speed && $0.effectID == region.effectID && idsInSelection.contains($0.clipID)
+            }
+            let owners = selected.isEmpty ? [region] : selected
+            let ids = Set(owners.map(\.clipID))
+            var targets = timeline.selection(ids: ids)
+            targets.range = selection.range
+            let bounds = EditInterval((owners.map(\.range.lowerBound).min() ?? region.range.lowerBound)...(owners.map(\.range.upperBound).max() ?? region.range.upperBound))
+            let range = targets.range.flatMap { $0.intersection(bounds) } ?? bounds
+            return ToolRequest(tool: .speed, range: range.seconds, scopeTitle: targets.title,
+                               effectID: region.effectID, clipIDs: targets.video, targets: targets)
+        }
         let audio = [.enhanceAudio, .volume, .censorAudio].contains(region.tool)
         let matching = toolRegions.filter { $0.tool == region.tool && $0.effectID == region.effectID }
         let event = applicationRegions(for: region, matching: matching, openingApplication: openingBadge)
@@ -740,6 +766,12 @@ extension EditState {
     func removingTool(_ request:ToolRequest)->EditState {
         guard let id=request.effectID else {return self}
         var result=self
+        if request.tool == .speed {
+            let scoped = request.speedScope(in: self)
+            result.timeline = scoped.timeline
+            result.timeline.setSpeed(nil, selection: scoped.selection, removingOnly: id)
+            return result
+        }
         if request.tool == .subtitles { result.timeline.removeSubtitles(); return result }
         if request.tool == .color {
             result.setGrade(nil, in: request.range, videos: request.clipIDs ?? Set(timeline.video.map(\.id)), removingOnly: id)
@@ -791,7 +823,7 @@ extension EditState {
                 if result.clips[index].videoEffects?.isEmpty == true {result.clips[index].videoEffects=nil}
             case .text:result.clips[index].texts?.removeAll {$0.id==id}
             case .image:result.clips[index].images?.removeAll {$0.id==id}
-            case .speed:if result.clips[index].speed?.id==id {result.clips[index].speed=nil}
+            case .speed: break // Handled on both tracks above.
             case .color: break
             case .crop:if result.clips[index].crop?.id==id {result.clips[index].crop=nil}
             case .mirror:if result.clips[index].mirror?.id==id {result.clips[index].mirror=nil}
@@ -900,6 +932,10 @@ extension EditState {
             }
         }
         for audio in timeline.audio {
+            if audio.followsVideo == nil, let speed = audio.speed {
+                result.append(ToolRegion(tool: .speed, effectID: speed.id, clipID: audio.id, range: audio.interval.seconds,
+                                         label: "\(speed.rate.formatted(.number.precision(.fractionLength(0...2))))×"))
+            }
             for region in audio.censors {
                 result.append(ToolRegion(tool: .censorAudio, effectID: region.id, clipID: audio.id, range: (audio.start + region.interval.start).seconds...(audio.start + region.interval.end).seconds, label: "Censor audio"))
             }
@@ -925,7 +961,7 @@ extension EditState {
                        && Set([relation.outgoing, relation.incoming].compactMap { $0 }) == Set(plan.video)
                }) { continue }
             let id = plan.placementID ?? plan.video[0]
-            result.append(ToolRegion(tool: .placement, effectID: id, clipID: plan.video[0], range: plan.interval.seconds, label: plan.placementID == nil ? "Placement · default" : "Placement"))
+            result.append(ToolRegion(tool: .placement, effectID: id, clipID: plan.video[0], range: plan.interval.seconds, label: plan.placementID == nil ? "Placement · default" : "Placement", placementParticipants: Set(plan.video)))
         }
         for join in layout.joins {
             guard let transition = join.transition else { continue }
@@ -1193,6 +1229,19 @@ struct ToolRequest: Identifiable {
     }
     func previewState(_ draft: EditState, in original: EditState) -> EditState {
         scopedEffect?.applying(draft, to: original) ?? draft
+    }
+    func speedScope(in state: EditState) -> (timeline: TrackTimeline, selection: TimelineSelection) {
+        let selection = targets ?? clipIDs.map { TimelineSelection(video: $0) } ?? state.timeline.entireSelection(range: EditInterval(range))
+        var scoped = state.timeline.scoped(selection)
+        if let effectID {
+            scoped.selection.video = Set(scoped.timeline.video.filter {
+                scoped.selection.video.contains($0.id) && $0.content.speed?.id == effectID
+            }.map(\.id))
+            scoped.selection.audio = Set(scoped.timeline.audio.filter {
+                scoped.selection.audio.contains($0.id) && ($0.followsVideo.map(scoped.selection.video.contains) ?? ($0.speed?.id == effectID))
+            }.map(\.id))
+        }
+        return scoped
     }
     func videoScope(in state: EditState) -> (EditState, Set<UUID>) {
         if let targets {

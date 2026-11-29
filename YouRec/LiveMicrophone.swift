@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import Foundation
+import os
 
 // The engine PCM is copied before this value is published. After construction
 // the buffer is immutable and retained until the encoder queue consumes it.
@@ -16,7 +17,12 @@ final class LiveMicrophone: @unchecked Sendable {
     private(set) var simulatedNegotiations = 0
     #endif
     var onSample: ((CapturedAudio) -> Void)?
+    private var lastDelivery: OSAllocatedUnfairLock<TimeInterval>?
     var isRunning: Bool { engine?.isRunning == true }
+    var isDelivering: Bool {
+        guard isRunning, let lastDelivery else { return false }
+        return lastDelivery.withLock { ProcessInfo.processInfo.systemUptime - $0 < 0.8 }
+    }
     func owns(_ candidate: AVAudioEngine?) -> Bool { candidate != nil && candidate === engine }
 
     func start() throws {
@@ -41,9 +47,13 @@ final class LiveMicrophone: @unchecked Sendable {
         let output = node.outputFormat(forBus: 0)
         guard hardware.sampleRate > 0, hardware.channelCount > 0,
               output.sampleRate > 0, output.channelCount > 0 else { throw AudioProcessingError.invalidFormat }
+        // Each tap has its own clock. Queued buffers from a retired input cannot
+        // make its replacement look ready after an interruption.
+        let delivery = OSAllocatedUnfairLock(initialState: -Double.infinity)
         node.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, time in
             guard buffer.frameLength > 0, time.isHostTimeValid else { return }
             guard let sample = try? CapturePCM.sample(buffer, at: CMClockMakeHostTimeFromSystemUnits(time.hostTime)) else { return }
+            delivery.withLock { $0 = ProcessInfo.processInfo.systemUptime }
             self?.onSample?(CapturedAudio(sample: sample))
         }
         do { try next.start() }
@@ -52,12 +62,14 @@ final class LiveMicrophone: @unchecked Sendable {
             next.stop()
             throw error
         }
+        lastDelivery = delivery
         engine = next
         inputID = port.uid
         format = hardware
     }
     func stop() {
         guard let old = engine else { return }
+        lastDelivery = nil
         engine = nil; inputID = nil; format = nil
         old.stop()
         old.inputNode.removeTap(onBus: 0)

@@ -406,7 +406,7 @@ final class LiveVideoEffects: @unchecked Sendable {
     #endif
     // One frame in flight, no unbounded capture-buffer queue. Submission takes a
     // lock and retains a buffer; Vision/GPU/decode/storage happen on our worker.
-    func submit(_ pixel: CVPixelBuffer, time: Double, recording: Bool, angle: CGFloat, mirrored: Bool, cameraStamp:CaptureZoomStamp?=nil,sourceCameraID:String?=nil,displayTime:Double?=nil,recordingReference:CVPixelBuffer?=nil, sensorTransform: CGAffineTransform = .identity) {
+    func submit(_ pixel: CVPixelBuffer, time: Double, recording: Bool, angle bufferAngle: CGFloat, mirrored: Bool, cameraStamp:CaptureZoomStamp?=nil,sourceCameraID:String?=nil,displayTime:Double?=nil,recordingReference:CVPixelBuffer?=nil, sensorTransform: CGAffineTransform = .identity, idleEffectAngle: CGFloat? = nil) {
         lock.lock();inputTime=(time,recording)
         guard enabled, !working else { if working { misses += 1 }; lock.unlock(); return }
         working = true; let token = generation; lock.unlock()
@@ -414,6 +414,7 @@ final class LiveVideoEffects: @unchecked Sendable {
             defer { self.lock.lock(); self.working = false; self.lock.unlock() }
             self.lock.lock(); let current = self.enabled && self.generation == token; self.lock.unlock()
             guard current else { return }
+            let angle = self.hasEffectPreview ? idleEffectAngle ?? bufferAngle : bufferAngle
             self.deliveryCameraID = sourceCameraID
             self.deliverySensorTransform = sensorTransform
             if let stamp = cameraStamp, let move = stamp.manualMove, move.compensatesSensorSwitch {
@@ -446,6 +447,17 @@ final class LiveVideoEffects: @unchecked Sendable {
                     self.lastFrameTime=local;self.updateCrashState(at:local)
                     self.frames += 1
                     var input = LogColor.image(pixel, displayReferred: true)
+                    if angle != bufferAngle {
+                        // Compose this lossless quarter turn into the existing effect render.
+                        // Mirroring on a camera connection happens after its rotation.
+                        let delta = CameraFraming.rotation(from: bufferAngle, to: angle, sourceMirrored: mirrored)
+                        switch (Int((delta / 90).rounded()) % 4 + 4) % 4 {
+                        case 1: input = input.oriented(.right)
+                        case 2: input = input.oriented(.down)
+                        case 3: input = input.oriented(.left)
+                        default: break
+                        }
+                    }
                     if self.plainFramePreview {
                         #if DEBUG
                         if self.failOnePlainPreview { self.failOnePlainPreview = false; throw VideoEffectError.buffer }
@@ -795,6 +807,9 @@ final class MetalEffectPreview: MTKView, MTKViewDelegate {
     private var captureAngle: CGFloat = 0
     private var capturedMirrored = false
     private(set) var previewAngle: CGFloat = 0
+    private var pictureRotationRadians: CGFloat {
+        CameraFraming.rotation(from: captureAngle, to: previewAngle, sourceMirrored: capturedMirrored) * .pi / 180
+    }
     private var expectedCaptureAngle: CGFloat?
 
     func orient(preview: CGFloat, capture: CGFloat) {
@@ -845,7 +860,7 @@ final class MetalEffectPreview: MTKView, MTKViewDelegate {
     }
     private func viewTransform(in bounds:CGRect)->CGAffineTransform? {
         guard let original=picture,bounds.width>0,bounds.height>0 else { return nil }
-        var transform=CGAffineTransform(rotationAngle:-(previewAngle-captureAngle)*CGFloat.pi/180)
+        var transform=CGAffineTransform(rotationAngle:-pictureRotationRadians)
         let rotated=original.extent.applying(transform)
         transform=transform.concatenating(CGAffineTransform(translationX:-rotated.minX,y:-rotated.minY))
         if mirrored != capturedMirrored { transform=transform.concatenating(CGAffineTransform(a:-1,b:0,c:0,d:1,tx:rotated.width,ty:0)) }
@@ -863,13 +878,16 @@ final class MetalEffectPreview: MTKView, MTKViewDelegate {
     }
     // Remove effect geometry and any bars introduced by switching cameras
     // mid-take before letting AVFoundation convert the preview point to the lens.
-    func captureOutputPoint(at point: CGPoint, sourceSize: CGSize) -> CGPoint? {
+    func captureOutputPoint(at point: CGPoint, sourceSize: CGSize, sourceAngle: CGFloat) -> CGPoint? {
         guard let picture, let source = sourcePoint(at: point, in: bounds), sourceSize.width > 0, sourceSize.height > 0 else { return nil }
         let frame = CGRect(origin: .zero, size: picture.extent.size)
-        let content = AVMakeRect(aspectRatio: sourceSize, insideRect: frame)
+        let delta = CameraFraming.rotation(from: captureAngle, to: sourceAngle, sourceMirrored: capturedMirrored)
+        let swap = !Int((delta / 90).rounded()).isMultiple(of: 2)
+        let content = AVMakeRect(aspectRatio: swap ? CGSize(width: sourceSize.height, height: sourceSize.width) : sourceSize, insideRect: frame)
         let pixel = CGPoint(x: source.x * frame.width, y: source.y * frame.height)
         guard content.contains(pixel) else { return nil }
-        let sensor = CGPoint(x: (pixel.x-content.minX)/content.width, y: (pixel.y-content.minY)/content.height).applying(sensorTransform)
+        let normalized = CGPoint(x: (pixel.x-content.minX)/content.width, y: (pixel.y-content.minY)/content.height)
+        let sensor = CameraFraming.oriented(normalized, angle: delta, mirrored: false).applying(sensorTransform)
         return CGPoint(x: sensor.x*sourceSize.width, y: sensor.y*sourceSize.height)
     }
     func framePoint(at point:CGPoint,in bounds:CGRect,clamped:Bool=true)->CGPoint? {
@@ -904,7 +922,7 @@ final class MetalEffectPreview: MTKView, MTKViewDelegate {
             return
         }
         guard var image = picture else { return }
-        let angle = (previewAngle-captureAngle)*CGFloat.pi/180
+        let angle = pictureRotationRadians
         image=image.transformed(by:CGAffineTransform(rotationAngle:-angle))
         image=image.transformed(by:CGAffineTransform(translationX:-image.extent.minX,y:-image.extent.minY))
         if mirrored != capturedMirrored { image=image.transformed(by:CGAffineTransform(a:-1,b:0,c:0,d:1,tx:image.extent.width,ty:0)) }

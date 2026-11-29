@@ -180,12 +180,14 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     @Published private(set) var frontLandscapeSupported = false
     @Published private(set) var frontLandscape = false
     @Published private(set) var takeCanvas: CGSize?
+    private var takePreviewIsWide: Bool?
     private struct PreviewGeometry: Equatable {
         let size: CGSize
         let angle: CGFloat
         var cameraID: String?
     }
     @Published private var deliveredPreview: PreviewGeometry?
+    fileprivate var previewBufferAngle: CGFloat { deliveredPreview?.angle ?? rotationAngle }
     private(set) var previewCanvas: CGSize? {
         get { deliveredPreview?.size }
         set { deliveredPreview = newValue.map { PreviewGeometry(size: $0, angle: rotationAngle) } }
@@ -202,6 +204,16 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         return CGRect(origin: .zero, size: canvas).applying(CGAffineTransform(rotationAngle: delta)).standardized.size
     }
     var showsWidePreview: Bool { displayCanvas.map { $0.width > $0.height } ?? frontLandscape }
+    func fittedPreviewCanvas(landscape: Bool) -> CGSize {
+        let canvas = previewLayoutCanvas ?? CGSize(width: 16, height: 9)
+        // Sample dimensions and rotation arrive separately, especially when the
+        // two lenses have different native orientations. The picture's aspect
+        // belongs to the current window, or to the framing chosen for this take.
+        let wide = takeCanvas != nil ? takePreviewIsWide ?? landscape :
+            (frontLandscape ? canvas.width > canvas.height : landscape)
+        let long = max(canvas.width, canvas.height), short = min(canvas.width, canvas.height)
+        return wide ? CGSize(width: long, height: short) : CGSize(width: short, height: long)
+    }
     var needsFramePreview: Bool {
         dualActive || faceFollowEnabled || manualFramePreview || (horizonEnabled && horizonUsesRear)
             || (stabilizationEnabled && singleStabilizationSupported) || frontLandscape || activeLog != nil
@@ -440,6 +452,8 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         }
     }
     private var microphoneRetry: DispatchWorkItem?
+    private var microphoneInterrupted = false
+    private var needsAudioActivation = true
     private var recoveringMic = false
     private var lastMicIssue: String?
     private var micRecoveryStarted = 0.0
@@ -452,6 +466,11 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     private var finalizing = false
     private var wantsPreview = true
     private var preferredAngle: CGFloat = 90
+    // On the media queue. The effect preview can use the future take's axes
+    // without changing the dimensions of the running camera output.
+    private var idleEffectAngle: CGFloat?
+    // Ignore exposures queued before the shutter while the data output changes axes.
+    private var firstWriterFrame: (lens: String, landscape: Bool, after: Double)?
     private var landscapeFrontEnabled = false
     private var captureCanvas: CGSize?
     private var deliveredCanvas: CGSize?
@@ -629,18 +648,29 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-            if type == .began { self?.stop(pause: true) }
-            else { self?.queue.async { if self?.wantsPreview == true { self?.configure() } } }
+            self?.queue.async {
+                guard let self, self.wantsPreview else { return }
+                if type == .began {
+                    self.microphoneInterrupted = true
+                    self.stopOnCaptureQueue(pause: true)
+                    self.releaseMicrophone()
+                } else {
+                    self.microphoneInterrupted = false
+                    self.needsAudioActivation = true
+                    self.configure()
+                }
+            }
         })
         observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             let previous = note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
             let previousIDs = previous?.inputs.map(\.uid) ?? []
             self?.queue.async {
+                guard let self, self.wantsPreview, !self.microphoneInterrupted else { return }
                 if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
-                    self?.microphoneRoute.deviceDisconnected(previousInputs: previousIDs)
+                    self.microphoneRoute.deviceDisconnected(previousInputs: previousIDs)
                 }
-                self?.scheduleMicrophoneRefresh()
+                self.scheduleMicrophoneRefresh()
             }
         })
         for name in [AVCaptureSession.wasInterruptedNotification, AVCaptureSession.runtimeErrorNotification] {
@@ -694,7 +724,10 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
                 guard let self, interruptedSession === self.activeSession else { return }
                 // Resume through the owner: starting the native session alone
                 // leaves the dual compositor inactive after background stop().
-                if self.wantsPreview { self.configure() }
+                if self.wantsPreview {
+                    self.microphoneInterrupted = false
+                    self.configure()
+                }
             }
         })
     }
@@ -834,6 +867,8 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
                 self.meterLock.lock(); self.dualLastFrame = ProcessInfo.processInfo.systemUptime; self.meterLock.unlock()
                 self.dualDeliveryWarned = false
             }
+            // iOS can return to the foreground without an interruption-ended notification.
+            self.microphoneInterrupted = false
             self.wantsPreview = true; self.playbackRequested = false
         }
         Task {
@@ -1068,8 +1103,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         guard wantsPreview else { return }
         if previewResetPending { recoverPreviewAfterReset(); return }
         guard !configured else {
-            do { try resumeSession() }
-            catch { publish { $0.error = error.localizedDescription; $0.ready = false }; return }
+            resumeSession()
             publish { $0.ready = self.activeSession.isRunning }
             return
         }
@@ -1077,7 +1111,6 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         configuring = true
         defer { configuring = false }
         do {
-            try activateRecorderAudio()
             devices = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera], mediaType: .video, position: .unspecified).devices
             guard let camera = devices.first(where: { $0.position == .back && $0.deviceType == .builtInWideAngleCamera }) ?? devices.first else { throw ProjectError.invalidMedia }
             let videoInput = try AVCaptureDeviceInput(device: camera)
@@ -1107,7 +1140,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             recoverMicrophone()
             publish {
                 for device in self.devices {
-                    $0.rotationPool[device.uniqueID] = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: $0.previewLayer)
+                    $0.rotationPool[device.uniqueID] = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: $0.previewView?.layer)
                 }
                 $0.cameras = self.devices.map { device in
                     let side = device.position == .front ? "Front" : "Rear"
@@ -1126,6 +1159,11 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     }
 
     private func activateRecorderAudio() throws {
+        #if DEBUG
+        if ProcessInfo.processInfo.systemUptime < probeCallOwnsAudioUntil {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(AVAudioSession.ErrorCode.insufficientPriority.rawValue))
+        }
+        #endif
         let audio = AVAudioSession.sharedInstance()
         var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
         if UserDefaults.standard.bool(forKey: Self.allowAudioPlaybackKey) { options.insert(.mixWithOthers) }
@@ -1137,14 +1175,13 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     func refreshAudioPlaybackPreference() {
         queue.async {
             guard self.configured, self.wantsPreview, !self.captureActive, !self.finalizing else { return }
-            do { try self.activateRecorderAudio() }
-            catch { self.publish { $0.warning = "Could not change audio playback. " + error.localizedDescription } }
+            self.needsAudioActivation = true
+            self.recoverMicrophone()
         }
     }
 
-    private func resumeSession() throws {
+    private func resumeSession() {
         refreshFramePreview()
-        try activateRecorderAudio()
         if dualEnabled {
             if !dualCapture.isDelivering {
                 meterLock.lock(); dualLastFrame = ProcessInfo.processInfo.systemUptime; meterLock.unlock()
@@ -1168,12 +1205,8 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         let serial = previewFrames.frameSerial, began = ProcessInfo.processInfo.systemUptime
         if activeSession.isRunning { activeSession.stopRunning() }
         microphoneEngine.resetAfterMediaServicesReset()
-        do { try resumeSession() }
-        catch {
-            #if DEBUG
-            traceCaptureFailure(error as NSError, event: "preview-restart-attempt")
-            #endif
-        }
+        needsAudioActivation = true
+        resumeSession()
         checkPreviewRecovery(token, attempt: attempt, serial: serial, began: began)
     }
     private func checkPreviewRecovery(_ token: UUID, attempt: Int, serial: UInt64, began: Double) {
@@ -1224,9 +1257,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         movie.queue.async { self.horizon.configure(maximum: nil) }
         if dualEnabled { dualCapture.stop() }
         if session.isRunning { session.stopRunning() }
-        microphoneRouteCheck?.cancel(); microphoneRouteCheck = nil
-        microphoneRetry?.cancel(); microphoneRetry = nil; recoveringMic = false
-        microphoneEngine.stop()
+        releaseMicrophone()
         let audio = AVAudioSession.sharedInstance()
         if playbackRequested {
             do {
@@ -1269,16 +1300,15 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         } else { refreshRotation() }
     }
     func rememberFramingOrientation(_ orientation: UIInterfaceOrientation) { interfaceOrientation = orientation }
-    func attachPreview(_ layer: AVCaptureVideoPreviewLayer) {
-        previewLayer = layer
-        for (id, coordinator) in rotationPool {
-            if let device = coordinator.device { rotationPool[id] = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer) }
-        }
-        if let device = rotationCoordinator?.device { bindRotation(to: device) }
-    }
     func attachPreviewView(_ view: CameraPreview.Preview) {
         previewView = view
-        attachPreview(view.previewLayer)
+        previewLayer = view.previewLayer
+        // Measure rotation relative to the untransformed viewport. The child
+        // video layer applies that rotation and must not feed it back to the coordinator.
+        for (id, coordinator) in rotationPool {
+            if let device = coordinator.device { rotationPool[id] = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: view.layer) }
+        }
+        if let device = rotationCoordinator?.device { bindRotation(to: device) }
         #if DEBUG
         if measuringPreviewRotation {
             view.effectsView?.probeDualPresentation = { [weak self] angle, time in
@@ -1308,7 +1338,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         switchCamera(target.id)
     }
     private func bindRotation(to device: AVCaptureDevice) {
-        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewView?.layer)
         if (hasActiveTake || state == .paused), let frozen = frozenAngles[device.uniqueID] {
             previewRotationAngle = frozen.preview
             queue.async {
@@ -1375,7 +1405,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         queue.async {
             guard !self.dualEnabled, !self.captureActive, !self.finalizing, !self.landscapeFrontEnabled else { return }
             self.preferredAngle = captureAngle
-            self.applyConnectionRotation()
+            self.movie.queue.async { self.idleEffectAngle = captureAngle }
         }
     }
     private func applyConnectionRotation() {
@@ -1389,6 +1419,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             }
         }
         let applied = preferredAngle
+        movie.queue.async { self.idleEffectAngle = applied }
         publish { if $0.rotationAngle != applied { $0.rotationAngle = applied } }
     }
 
@@ -1399,6 +1430,11 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         #endif
         finishEffectPosition(); cancelEffectFrameTools()
         if state != .paused && !hasActiveTake {
+            // Sample the posture at the shutter even if its KVO notification
+            // hasn't reached the capture queue yet.
+            refreshRotation()
+            let framing = fittedPreviewCanvas(landscape: interfaceOrientation.isLandscape)
+            takePreviewIsWide = framing.width > framing.height
             frozenAngles = rotationPool.mapValues { ($0.videoRotationAngleForHorizonLevelCapture, $0.videoRotationAngleForHorizonLevelPreview) }
             if frontLandscape { frozenAngles[cameraID] = (rotationAngle, previewRotationAngle) }
         }
@@ -1431,9 +1467,15 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             failedSegmentStart("Recording could not start. Check the camera and try again.", warning: true)
             return
         }
-        if !microphoneEngine.isRunning { recoverMicrophone() }
-        guard microphoneEngine.isRunning else {
-            failedSegmentStart("Waiting for the microphone. Try Record when the meter is active.", warning: true)
+        if !microphoneEngine.isDelivering {
+            // A tap on Record or Resume also retries if iOS omitted the end event.
+            microphoneInterrupted = false
+            if !recoveringMic { recoverMicrophone() }
+        }
+        guard microphoneEngine.isDelivering else {
+            let message = "Waiting for the microphone. Try Record when the meter is active."
+            lastMicIssue = message
+            failedSegmentStart(message, warning: true)
             return
         }
         do {
@@ -1473,6 +1515,19 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         refreshMicrophones()
         requestedStop = false
         next = .stop
+        let writerAngle = preferredAngle
+        let lens = input?.device.uniqueID
+        let changesAxes = !dualEnabled && movie.connection(with: .video).map {
+            $0.videoRotationAngle != writerAngle && $0.isVideoRotationAngleSupported(writerAngle)
+        } == true
+        movie.queue.sync {
+            firstWriterFrame = nil
+            if changesAxes, let lens, let previous = observedPreview, previous.cameraID == lens,
+               previous.size.width != previous.size.height {
+                let swap = !Int(((writerAngle - previous.angle) / 90).rounded()).isMultiple(of: 2)
+                firstWriterFrame = (lens, (previous.size.width > previous.size.height) != swap, Self.hostTime)
+            }
+        }
         applyConnectionRotation()
         publish { $0.state = .starting }
         let effects = dualEnabled ? videoEffects.filter { $0.kind != .dollyZoom && $0.kind != .crashZoom } : videoEffects
@@ -1531,17 +1586,18 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             return
         }
         #endif
-        queue.async {
-            guard self.captureActive else { return }
-            self.stopDolly(immediate:false,reason:pause ? "Move paused" : "Recording stopped")
-            // Stop wins over an automatic pause from a call, route loss or
-            // session interruption while the writer is finishing.
-            if pause && self.explicitStopRequested { return }
-            self.next = pause ? .pause : .stop
-            self.requestedStop = true
-            self.publish { $0.state = .saving }
-            if self.movie.isRecording { self.movie.stopRecording() }
-        }
+        queue.async { self.stopOnCaptureQueue(pause: pause) }
+    }
+
+    private func stopOnCaptureQueue(pause: Bool) {
+        guard captureActive else { return }
+        stopDolly(immediate: false, reason: pause ? "Move paused" : "Recording stopped")
+        // An explicit Stop wins over an automatic pause while the writer finishes.
+        if pause && explicitStopRequested { return }
+        next = pause ? .pause : .stop
+        requestedStop = true
+        publish { $0.state = .saving }
+        if movie.isRecording { movie.stopRecording() }
     }
     var mainLensAtOneX: CameraChoice? {
         guard cameras.contains(where: { $0.id == cameraID && !$0.front && $0.lens == .builtInUltraWideCamera }) else { return nil }
@@ -2099,7 +2155,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         takeHasMedia = false
         captureCanvas = nil
         refreshFramePreview()
-        publish { $0.takeCanvas = nil }
+        publish { $0.takeCanvas = nil; $0.takePreviewIsWide = nil }
     }
 
     private func recordZoom(_ device:AVCaptureDevice) {
@@ -2619,8 +2675,17 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         catch { if requested { publish { $0.warning = "iOS could not enable recording interruption protection." } } }
     }
 
+    private func releaseMicrophone() {
+        microphoneRouteCheck?.cancel(); microphoneRouteCheck = nil
+        microphoneRetry?.cancel(); microphoneRetry = nil
+        recoveringMic = false
+        needsAudioActivation = true
+        microphoneEngine.stop()
+        publish { $0.meterAvailable = false }
+    }
+
     private func scheduleMicrophoneRefresh() {
-        guard configured, wantsPreview, !previewResetPending else { return }
+        guard configured, wantsPreview, !microphoneInterrupted, !previewResetPending else { return }
         // Port and engine notifications describe successive steps of the same
         // negotiation. Query the settled route once, on the capture queue.
         if recoveringMic { return }
@@ -2631,33 +2696,61 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     }
 
     private func recoverMicrophone(attempt: Int = 0) {
-        guard configured, wantsPreview else { return }
+        guard configured, wantsPreview, !microphoneInterrupted else { return }
         microphoneRetry?.cancel(); microphoneRetry = nil
         if attempt == 0 { micRecoveryStarted = ProcessInfo.processInfo.systemUptime }
         recoveringMic = true
-        refreshMicrophones()
         do {
+            // A call can release the camera before it releases the audio session.
+            // Activation, route selection and the tap must all be recoverable.
+            if needsAudioActivation {
+                try activateRecorderAudio()
+                needsAudioActivation = false
+            }
+            refreshMicrophones()
             try microphoneEngine.start()
-            recoveringMic = false
-            let resolved = lastMicIssue; lastMicIssue = nil
-            publish { camera in
-                camera.meterAvailable = true
-                if let resolved, camera.warning == resolved { camera.warning = nil }
-            }
         } catch {
-            let delays = [0.12, 0.25, 0.5, 0.8, 1.0]
-            if attempt < delays.count {
-                let work = DispatchWorkItem { [weak self] in self?.recoverMicrophone(attempt: attempt + 1) }
-                microphoneRetry = work
-                queue.asyncAfter(deadline: .now() + delays[attempt], execute: work)
-                return
-            }
+            retryMicrophone(after: attempt)
+            return
+        }
+        if microphoneEngine.isDelivering { microphoneRecovered(); return }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, self.wantsPreview, !self.microphoneInterrupted else { return }
+            // A route change during warm-up may have been coalesced. Re-read
+            // the current input before marking this tap healthy.
+            if self.microphoneEngine.isDelivering { self.recoverMicrophone(attempt: attempt) }
+            else { self.microphoneEngine.stop(); self.retryMicrophone(after: attempt) }
+        }
+        microphoneRetry = check
+        queue.asyncAfter(deadline: .now() + 0.9, execute: check)
+    }
+
+    private func microphoneRecovered() {
+        recoveringMic = false
+        let resolved = lastMicIssue; lastMicIssue = nil
+        publish { camera in
+            camera.meterAvailable = true
+            if let resolved, camera.warning == resolved { camera.warning = nil }
+        }
+    }
+
+    private func retryMicrophone(after attempt: Int) {
+        let delays = [0.12, 0.25, 0.5, 0.8, 1.0]
+        needsAudioActivation = true
+        if attempt >= delays.count {
             recoveringMic = false
             let message = captureActive ? "Microphone disconnected. Recording paused." : "Microphone unavailable. Check the input in the microphone menu."
-            lastMicIssue = message
-            publish { $0.meterAvailable = false; $0.warning = message }
-            if captureActive { stop(pause: true) }
+            if lastMicIssue != message {
+                lastMicIssue = message
+                publish { $0.meterAvailable = false; $0.warning = message }
+            }
+            if captureActive { stopOnCaptureQueue(pause: true) }
         }
+        // Keep checking a busy route at low frequency while the camera is open.
+        // Leaving the recorder or receiving a new interruption cancels this work.
+        let work = DispatchWorkItem { [weak self] in self?.recoverMicrophone(attempt: min(attempt + 1, delays.count)) }
+        microphoneRetry = work
+        queue.asyncAfter(deadline: .now() + (attempt < delays.count ? delays[attempt] : 5), execute: work)
     }
 
     func selectMicrophone(_ id: String) {
@@ -2690,7 +2783,7 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         }
     }
     private func refreshMicrophones() {
-        guard configured, wantsPreview else { return }
+        guard configured, wantsPreview, !microphoneInterrupted, !needsAudioActivation else { return }
         let audio = AVAudioSession.sharedInstance()
         let ports = audio.availableInputs ?? []
         let actual = audio.currentRoute.inputs.first
@@ -2940,7 +3033,22 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             }
             previewFrames.store(pixel, angle: angle, mirrored: connection.isVideoMirrored)
             effectFrameAngle = angle; effectFrameMirrored = connection.isVideoMirrored
-            if !movie.isRecording { liveEffects.submit(pixel,time:sampleBuffer.presentationTimeStamp.seconds,recording:false,angle:effectFrameAngle,mirrored:effectFrameMirrored,cameraStamp:effectCameraStamp,sourceCameraID:effectSourceCameraID,sensorTransform:singleFollow.sensorTransform) }
+            if !movie.isRecording { liveEffects.submit(pixel,time:sampleBuffer.presentationTimeStamp.seconds,recording:false,angle:effectFrameAngle,mirrored:effectFrameMirrored,cameraStamp:effectCameraStamp,sourceCameraID:effectSourceCameraID,sensorTransform:singleFollow.sensorTransform, idleEffectAngle: idleEffectAngle) }
+            if movie.isRecording, let first = firstWriterFrame {
+                if first.lens == effectSourceCameraID {
+                    if frameTime < first.after { return }
+                    if (size.width > size.height) != first.landscape {
+                        if frameTime - first.after > 2 {
+                            // An unsupported or interrupted format transition must not
+                            // leave Record waiting indefinitely for its first frame.
+                            movie.stopRecording()
+                            publish { $0.warning = "The camera could not start in the selected orientation. Please try recording again." }
+                        }
+                        return
+                    }
+                }
+                firstWriterFrame = nil
+            }
         }
         guard let clock = session.synchronizationClock, !CFEqual(clock, host) else { movie.appendVideo(sampleBuffer); return }
         var timing = CMSampleTimingInfo()
@@ -3045,13 +3153,13 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
     private var requestedPreviewTurn: (angle: CGFloat, time: CFTimeInterval)?
     private var previewTurnTimings: [Double] = []
     private func notePreviewRotationRequest(_ angle: CGFloat) {
-        guard measuringPreviewRotation, let connection = previewLayer?.connection,
-              connection.videoRotationAngle != angle, requestedPreviewTurn?.angle != angle else { return }
+        guard measuringPreviewRotation, let previewView,
+              previewView.pictureAngle != angle, requestedPreviewTurn?.angle != angle else { return }
         requestedPreviewTurn = (angle, CACurrentMediaTime())
     }
     fileprivate func notePreviewRotationApplied() {
         guard measuringPreviewRotation, let requested = requestedPreviewTurn,
-              previewLayer?.connection?.videoRotationAngle == requested.angle else { return }
+              previewView?.pictureAngle == requested.angle else { return }
         previewTurnTimings.append((CACurrentMediaTime() - requested.time) * 1000)
         requestedPreviewTurn = nil
     }
@@ -3072,8 +3180,9 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
 
     @MainActor fileprivate var previewTurnReport: String {
         let timings = previewTurnTimings.map { String(format: "%.3f", $0) }.joined(separator: ",")
-        return "Observer to preview connection (ms): " + timings + "; " + interfaceTurnReport +
+        return "Observer to preview orientation (ms): " + timings + "; " + interfaceTurnReport +
             "; dual presented (ms): " + dualTurnTimes.map(String.init).joined(separator: ",") +
+            "; native angle: " + String(describing: previewLayer?.connection?.videoRotationAngle ?? -1) +
             "; layout: " + String(describing: probePreviewLayout())
     }
     @MainActor func probeLockedRotation(_ quarterTurns: Int?) {
@@ -3085,10 +3194,11 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
             guard let value else { return [] }
             return [Double(value.minX), Double(value.minY), Double(value.width), Double(value.height)]
         }
-        return ["frontLandscape": frontLandscape, "gravity": previewLayer?.videoGravity.rawValue ?? "",
-                "bounds": rect(previewLayer?.bounds),
-                "pictureRect": rect(previewLayer?.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))),
-                "previewRotation": Double(previewLayer?.connection?.videoRotationAngle ?? -1),
+        return ["frontLandscape": frontLandscape, "gravity": previewView?.pictureGravity.rawValue ?? "",
+                "bounds": rect(previewView?.bounds),
+                "pictureRect": rect(previewView?.nativePictureRect),
+                "previewRotation": Double(previewView?.pictureAngle ?? -1),
+                "connectionRotation": Double(previewLayer?.connection?.videoRotationAngle ?? -1),
                 "effectsHidden": previewView?.effectsView?.isHidden ?? true,
                 "effectsFill": previewView?.effectsView?.fill ?? true,
                 "effectsBounds": rect(previewView?.effectsView?.bounds)]
@@ -3116,6 +3226,15 @@ final class CaptureController: NSObject, ObservableObject, AVCaptureVideoDataOut
         var data = (try? Data(contentsOf: url)) ?? Data()
         if data.count > 128_000 { data = Data() }
         data.append(line); data.append(10); try? data.write(to: url, options: .atomic)
+    }
+    private var probeCallOwnsAudioUntil = 0.0
+    func probeCallHoldingAudio(for seconds: Double) async {
+        await withCheckedContinuation { continuation in queue.async {
+            self.microphoneEngine.stop()
+            try? AVAudioSession.sharedInstance().setActive(false)
+            self.probeCallOwnsAudioUntil = ProcessInfo.processInfo.systemUptime + seconds
+            continuation.resume()
+        } }
     }
     func probeMediaServicesReset() async {
         await withCheckedContinuation { continuation in queue.async {
@@ -3255,8 +3374,11 @@ struct CameraPreview: UIViewRepresentable {
         self.camera = camera; self.fill = fill; self.dismissEffects = dismissEffects
     }
     final class Preview: UIView, UIGestureRecognizerDelegate {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        let previewLayer = AVCaptureVideoPreviewLayer()
+        var pictureGravity: AVLayerVideoGravity = .resizeAspect {
+            didSet { if pictureGravity != oldValue { layoutNativePicture(); layoutAssistedFrame() } }
+        }
+        private(set) var pictureAngle: CGFloat = 0
         var mirrored = false
         weak var focusCamera: CaptureController?
         private let focusBox = UIView()
@@ -3284,7 +3406,6 @@ struct CameraPreview: UIViewRepresentable {
         private var previewObservation: NSKeyValueObservation?
         private var resumed: ((Bool) -> Void)?
         private var waitingForStoppedPreview = false
-        private var resumeAngle: CGFloat = 0
         private let pausedLabel = UILabel()
         #if DEBUG
         private(set) var freezeCount = 0
@@ -3296,6 +3417,13 @@ struct CameraPreview: UIViewRepresentable {
 
         override init(frame: CGRect) {
             super.init(frame: frame)
+            clipsToBounds = true
+            // AVFoundation can resize its internal video surface one display
+            // refresh after its layer. Give it stable coordinates and transform
+            // the already-fitted picture into the viewport atomically.
+            previewLayer.bounds = CGRect(x: 0, y: 0, width: 1024, height: 1024)
+            previewLayer.videoGravity = .resizeAspect
+            layer.insertSublayer(previewLayer, at: 0)
             addGestureRecognizer(targetTap)
             backgroundPan.maximumNumberOfTouches=2;backgroundPan.delegate=self;backgroundPinch.delegate=self
             addGestureRecognizer(backgroundPan);addGestureRecognizer(backgroundPinch)
@@ -3326,6 +3454,7 @@ struct CameraPreview: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             if backgroundBounds != bounds.size {backgroundBounds=bounds.size;backgroundPanPoint=nil;backgroundPinchPoint=nil;backgroundScale=1}
+            layoutNativePicture()
             effectsView?.frame = bounds
             layoutAssistedFrame()
             frozenImage.frame = bounds
@@ -3391,20 +3520,45 @@ struct CameraPreview: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
-            if let connection = previewLayer.connection, connection.videoRotationAngle != angle,
-               connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+            pictureAngle = angle
+            layoutNativePicture()
             let needsLayout = effectsView?.previewAngle != angle
             effectsView?.orient(preview: angle, capture: capture)
             if needsLayout { layoutAssistedFrame() }
         }
+        // Keep the preview connection streaming in its own axes. Changing its
+        // rotation during a window resize can take the live picture off screen.
+        // Rotate and size its layer together, without animating via a smaller rectangle.
+        private func layoutNativePicture() {
+            guard let connection = previewLayer.connection else { return }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            if connection.isVideoMirroringSupported {
+                if connection.automaticallyAdjustsVideoMirroring { connection.automaticallyAdjustsVideoMirroring = false }
+                if connection.isVideoMirrored != mirrored { connection.isVideoMirrored = mirrored }
+            }
+            let angle = CameraFraming.rotation(from: connection.videoRotationAngle, to: pictureAngle, sourceMirrored: connection.isVideoMirrored) * .pi / 180
+            let sideways = abs(sin(angle)) > 0.5
+            let video = previewLayer.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+            guard video.width > 1, video.height > 1, !bounds.isEmpty else { return }
+            let x = bounds.width / (sideways ? video.height : video.width)
+            let y = bounds.height / (sideways ? video.width : video.height)
+            let scale = pictureGravity == .resizeAspectFill ? max(x, y) : min(x, y)
+            previewLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            previewLayer.setAffineTransform(CGAffineTransform(rotationAngle: angle).scaledBy(x: scale, y: scale))
+        }
+        var nativePictureRect: CGRect {
+            let rect = previewLayer.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return layer.convert(rect, from: previewLayer)
+        }
         private func layoutAssistedFrame() {
             guard let display = assistLayer, let effectsView else { return }
-            let rotation = (effectsView.previewAngle - assistedFrameAngle) * .pi / 180
+            let rotation = CameraFraming.rotation(from: assistedFrameAngle, to: effectsView.previewAngle, sourceMirrored: assistedFrameMirrored) * .pi / 180
             let sideways = abs(sin(rotation)) > 0.5
             CATransaction.begin(); CATransaction.setDisableActions(true)
             display.bounds = CGRect(origin: .zero, size: sideways ? CGSize(width: bounds.height, height: bounds.width) : bounds.size)
             display.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            display.videoGravity = previewLayer.videoGravity
+            display.videoGravity = pictureGravity
             display.setAffineTransform(CGAffineTransform(rotationAngle: rotation)
                 .concatenating(CGAffineTransform(scaleX: mirrored == assistedFrameMirrored ? 1 : -1, y: 1)))
             CATransaction.commit()
@@ -3463,12 +3617,12 @@ struct CameraPreview: UIViewRepresentable {
             guard let subjectTap else {
                 guard let camera = focusCamera, !camera.readings.focusLocked, !camera.dualActive,
                       frozenImage.isHidden, previewLayer.connection != nil else { return }
-                let picture = previewLayer.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+                let picture = nativePictureRect
                 if let effectsView, (assistLayer != nil || (!effectsView.isHidden && !effectsView.nativeOverlay)), let size = camera.previewCanvas {
-                    guard let output = effectsView.captureOutputPoint(at: point, sourceSize: size) else { return }
+                    guard let output = effectsView.captureOutputPoint(at: point, sourceSize: size, sourceAngle: camera.previewBufferAngle) else { return }
                     camera.autofocus(at: output, marker: point, inOutputPixels: true)
                 } else if picture.contains(point) {
-                    camera.autofocus(at: previewLayer.captureDevicePointConverted(fromLayerPoint: point), marker: point)
+                    camera.autofocus(at: previewLayer.captureDevicePointConverted(fromLayerPoint: previewLayer.convert(point, from: layer)), marker: point)
                 }
                 return
             }
@@ -3481,8 +3635,8 @@ struct CameraPreview: UIViewRepresentable {
         func freeze(using frames: PreviewFrameStore, completion: @escaping (Bool) -> Void) {
             let token = UUID(); generation = token
             previewObservation = nil
-            let angle = previewLayer.connection?.videoRotationAngle ?? 0
-            let fill = previewLayer.videoGravity == .resizeAspectFill
+            let angle = pictureAngle
+            let fill = pictureGravity == .resizeAspectFill
             frames.image(previewAngle: angle, mirrored: previewLayer.connection?.isVideoMirrored ?? false) { [weak self] image in
                 guard let self, self.generation == token else { completion(false); return }
                 CATransaction.begin()
@@ -3510,7 +3664,7 @@ struct CameraPreview: UIViewRepresentable {
             guard let token = generation else { completion(false); return }
             self.mirrored = mirrored
             resumed = completion
-            resumeAngle = angle; waitingForStoppedPreview = true
+            pictureAngle = angle; waitingForStoppedPreview = true
             if framePreview, let effectsView {
                 // The visible surface is Metal, so native isPreviewing cannot
                 // certify it. Release the cover only after a fresh frame from
@@ -3525,10 +3679,7 @@ struct CameraPreview: UIViewRepresentable {
                     self.resumeNativePreview(token: token, fallback: true)
                 }
                 if let connection = previewLayer.connection {
-                    if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
-                    if connection.isVideoMirroringSupported {
-                        connection.automaticallyAdjustsVideoMirroring = false; connection.isVideoMirrored = mirrored
-                    }
+                    layoutNativePicture()
                     connection.isEnabled = true
                 }
             } else {
@@ -3564,10 +3715,7 @@ struct CameraPreview: UIViewRepresentable {
             guard generation == token else { return }
             if waitingForStoppedPreview {
                 guard !previewLayer.isPreviewing, let connection = previewLayer.connection else { return }
-                if connection.isVideoRotationAngleSupported(resumeAngle) { connection.videoRotationAngle = resumeAngle }
-                if connection.isVideoMirroringSupported {
-                    connection.automaticallyAdjustsVideoMirroring = false; connection.isVideoMirrored = mirrored
-                }
+                layoutNativePicture()
                 waitingForStoppedPreview = false
                 connection.isEnabled = true
                 return
@@ -3601,7 +3749,7 @@ struct CameraPreview: UIViewRepresentable {
         view.previewLayer.session = camera.session
         camera.attachPreviewView(view)
         view.configureCaptureButtons(camera:camera)
-        view.previewLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        view.pictureGravity = fill ? .resizeAspectFill : .resizeAspect
         return viewport
     }
     func updateUIView(_ viewport: RecorderZoomViewport, context: Context) {
@@ -3610,7 +3758,7 @@ struct CameraPreview: UIViewRepresentable {
         view.dismissEffects = dismissEffects
         view.configureCaptureButtons(camera:camera)
         let gravity: AVLayerVideoGravity = fill ? .resizeAspectFill : .resizeAspect
-        if view.previewLayer.videoGravity != gravity { view.previewLayer.videoGravity = gravity }
+        view.pictureGravity = gravity
         let angle = camera.displayedPreviewAngle
         view.effectsView?.fill = fill; view.effectsView?.mirrored = camera.frontPreviewMirrored
         view.mirrored = camera.frontPreviewMirrored
@@ -3621,7 +3769,7 @@ struct CameraPreview: UIViewRepresentable {
         if CommandLine.arguments.contains("--probe-lens-controls"), let device = AVCaptureDevice(uniqueID: camera.cameraID) {
             let focus = "continuous=\(device.isFocusModeSupported(.continuousAutoFocus)) single=\(device.isFocusModeSupported(.autoFocus)) point=\(device.isFocusPointOfInterestSupported) custom=\(device.isLockingFocusWithCustomLensPositionSupported) afPoint=\(device.focusPointOfInterest.x),\(device.focusPointOfInterest.y)"
             let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-            let nativePicture = view.previewLayer.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let nativePicture = view.nativePictureRect
             view.accessibilityValue = "\(device.deviceType.rawValue) \(focus) zoom=\(device.videoZoomFactor) format=\(dims.width)x\(dims.height) capture=\(camera.rotationAngle) preview=\(angle) canvas=\(String(describing: camera.previewCanvas)) fitted=\(String(describing: camera.previewLayoutCanvas)) bounds=\(view.bounds.size) native=\(nativePicture) frozen=\(view.frozenVisible) upscale=\(device.activeFormat.videoZoomFactorUpscaleThreshold) nativeStops=\(device.activeFormat.secondaryNativeResolutionZoomFactors)"
         }
         if CommandLine.arguments.contains("--probe-lens-controls") {
@@ -3634,10 +3782,6 @@ struct CameraPreview: UIViewRepresentable {
                 + " apertureAuto=\(device.automaticallyAdjustsLensAperture)"
         }
         #endif
-        if let connection = view.previewLayer.connection, connection.isVideoMirroringSupported {
-            if connection.automaticallyAdjustsVideoMirroring { connection.automaticallyAdjustsVideoMirroring = false }
-            if connection.isVideoMirrored != camera.frontPreviewMirrored { connection.isVideoMirrored = camera.frontPreviewMirrored }
-        }
         #if DEBUG
         if camera.measuringPreviewRotation {
             camera.notePreviewRotationApplied()

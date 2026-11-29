@@ -568,6 +568,8 @@ private struct DesktopInsetControls: View {
 
 struct DesktopRecorderView: View {
     @ObservedObject var camera: DesktopRecorder
+    @StateObject private var promptPosition = TeleprompterPosition()
+    @State private var editingPrompt = false
     let project: Project?
     let start, newProject, projects, edit: () -> Void
     let inserting: Bool
@@ -598,6 +600,9 @@ struct DesktopRecorderView: View {
                             } else { Text("Waiting for camera…").foregroundStyle(.secondary) }
                         }.padding().background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
                     }
+                }
+                .overlay(alignment: .top) {
+                    CameraTeleprompter(recording: camera.state == .recording && !editingPrompt, position: promptPosition).padding(12)
                 }
                 Divider()
                 ScrollView {
@@ -644,6 +649,7 @@ struct DesktopRecorderView: View {
                         }
                     }.pickerStyle(.menu).frame(maxWidth: .infinity, alignment: .leading).padding()
                     .disabled(camera.hasActiveTake)
+                    Button { editingPrompt = true } label: { TeleprompterSettingsLabel() }.padding(.horizontal)
                 }.frame(width: 280)
             }
             Divider()
@@ -657,6 +663,12 @@ struct DesktopRecorderView: View {
                     .disabled(camera.state == .saving || (!camera.hasActiveTake && (!camera.ready || camera.picking)))
                     .accessibilityIdentifier("desktop.record")
             }.padding()
+        }
+        .onChange(of: camera.state) { _, state in
+            if state == .idle { promptPosition.rewind() }
+        }
+        .sheet(isPresented: $editingPrompt) {
+            NavigationStack { TeleprompterSettings { editingPrompt = false } }
         }
     }
 }

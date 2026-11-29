@@ -106,6 +106,7 @@ struct CoreTests {
             }
             return
         }
+        if CommandLine.arguments.contains("--speed-only") { try await speedRangeTests(root: root); return }
         if CommandLine.arguments.contains("--video-tools-only") { try await videoToolsTests(root: root); return }
         if CommandLine.arguments.contains("--effects-only") { try await videoEffectIntegrationTests(root: root); return }
         if CommandLine.arguments.contains("--history-only") { return }
@@ -190,6 +191,11 @@ struct CoreTests {
         let whole = EditState(clips: [TimelineClip(sourceID: source.id, start: 0, end: 4)])
         let split = TimelineEditing.split(whole, at: 2)
         try require(split.clips.count == 2 && split.duration == 4 && split.clips[0].end == split.clips[1].start, "Split keeps all frames and source coordinates")
+        for stop in [61.0 * 1001 / 60000, 50237.0 / 48000] {
+            let divided = TimelineEditing.split(whole, at: stop).timeline
+            try require(divided.video[0].end == EditTime(stop) && divided.audio[0].end == EditTime(stop) &&
+                        divided.video[1].start == divided.audio[1].start, "A split preserves the stopped timestamp between 30 fps ticks")
+        }
         try require(TimelineEditing.split(whole, at: 0) == whole, "Boundary split does not create an empty clip")
         let removed = TimelineEditing.removing(1...3, from: split)
         try require(removed.clips.count == 2 && removed.duration == 2 && removed.clips[0].start == 0 && removed.clips[0].end == 1 && removed.clips[1].start == 3 && removed.clips[1].end == 4, "Ripple range deletion crosses clip boundaries without shifting source coordinates")

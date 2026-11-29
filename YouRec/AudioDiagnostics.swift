@@ -447,6 +447,9 @@ enum CaptureDiagnostics {
             if rotate {
                 if !camera.focusPeaking { camera.toggleFocusPeaking() }
                 guard let bounds = camera.probePreviewLayout()["bounds"] as? [Double], bounds.count == 4 else { throw ProjectError.invalidMedia }
+                let initial = await camera.probeSnapshot()
+                guard let outputAngle = initial["connectionRotation"] as? Double,
+                      var lastFrame = initial["previewSerial"] as? UInt64 else { throw ProjectError.invalidMedia }
                 var changes = 0, samples = 0
                 for turns in [1, 0, 3, 1] {
                     camera.probeLockedRotation(turns)
@@ -457,7 +460,13 @@ enum CaptureDiagnostics {
                         samples += 1
                         if abs(rect[2] - bounds[2]) > 2 || abs(rect[3] - bounds[3]) > 2 { changes += 1 }
                     }
-                    guard camera.rotationAngle == wanted else { throw ProjectError.invalidMedia }
+                    let snapshot = await camera.probeSnapshot()
+                    guard snapshot["rotation"] as? Double == wanted,
+                          snapshot["connectionRotation"] as? Double == outputAngle,
+                          let serial = snapshot["previewSerial"] as? UInt64, serial > lastFrame else {
+                        throw NSError(domain: "CameraQA", code: 1, userInfo: [NSLocalizedDescriptionKey: "Turning the device changed the idle camera output or interrupted frame delivery"])
+                    }
+                    lastFrame = serial
                 }
                 report["lockedRotationSamples"] = samples; report["incorrectViewportSamples"] = changes
                 guard changes == 0 else { throw NSError(domain: "CameraQA", code: 1, userInfo: [NSLocalizedDescriptionKey: "Locked preview changed size during rotation"]) }
@@ -982,6 +991,72 @@ enum CaptureDiagnostics {
             report["previewAtFailure"] = camera.probePreviewLayout()
             report["cameraError"] = camera.error ?? ""; report["cameraWarning"] = camera.warning ?? ""
             camera.stop(); try? await wait { !camera.hasActiveTake }
+        }
+    }
+
+    static func microphoneCall(_ camera: CaptureController) async {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let root = documents.appendingPathComponent("MicrophoneCallDiagnostics-" + UUID().uuidString)
+        let previous = camera.onSegment
+        var files: [URL] = []
+        var report: [String: Any] = ["status": "running"]
+        func save() {
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted]) {
+                try? data.write(to: root.appendingPathComponent("report.json"), options: .atomic)
+            }
+        }
+        func interrupt(_ type: AVAudioSession.InterruptionType) {
+            NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(),
+                userInfo: [AVAudioSessionInterruptionTypeKey: type.rawValue])
+        }
+        camera.onSegment = { url, completed in files.append(url); completed(true) }
+        defer {
+            camera.suspend()
+            camera.onSegment = previous
+            save()
+        }
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try root.lastPathComponent.write(to: documents.appendingPathComponent("microphone-call-latest.txt"), atomically: true, encoding: .utf8)
+            camera.prepare()
+            try await wait { camera.ready && camera.readings.audioArriving }
+            let port = camera.microphoneID
+            camera.start(in: root)
+            let signals = ["audio interruption ended", "camera interruption ended", "return to camera"]
+            for (index, signal) in signals.enumerated() {
+                try await wait { camera.state == .recording }
+                try await Task.sleep(for: .seconds(2))
+                interrupt(.began)
+                try await wait { camera.state == .paused && files.count == index + 1 }
+                // The first case outlasts the fast retries and exercises the
+                // slower foreground recovery without tapping Record again.
+                await camera.probeCallHoldingAudio(for: index == 0 ? 4 : 1.6)
+                report["step"] = signal; save()
+                switch index {
+                case 0: interrupt(.ended)
+                case 1: NotificationCenter.default.post(name: AVCaptureSession.interruptionEndedNotification, object: camera.session)
+                default: camera.prepare()
+                }
+                try await Task.sleep(for: .seconds(2))
+                try await wait { camera.ready && camera.readings.audioArriving && camera.meterAvailable }
+                guard camera.error == nil, camera.state == .paused, camera.microphoneID == port else { throw ProjectError.invalidMedia }
+                camera.start(in: root)
+            }
+            try await wait { camera.state == .recording }
+            try await Task.sleep(for: .seconds(2))
+            camera.stop()
+            try await wait { camera.state == .idle && files.count == signals.count + 1 }
+            for file in files {
+                let asset = AVURLAsset(url: file)
+                guard let track = try await asset.loadTracks(withMediaType: .audio).first,
+                      try await track.load(.timeRange).duration.seconds > 1 else { throw ProjectError.invalidMedia }
+            }
+            report["files"] = files.map(\.lastPathComponent)
+            report["status"] = "passed"
+        } catch {
+            report["status"] = "failed"; report["error"] = error.localizedDescription; report["cameraError"] = camera.error ?? ""
+            camera.stop()
+            try? await wait { !camera.hasActiveTake }
         }
     }
 

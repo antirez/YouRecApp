@@ -674,14 +674,20 @@ final class ProjectStore: ObservableObject {
         operation = Task {
             defer { operation = nil; importing = false }
             do {
-                let original = try hydrated(unsavedDrafts[current.id] ?? current)
-                let copy = try await ProjectArchive.duplicate(original, in: disk, title: copyTitle(for: original.title)) { progress in
+                let copy = try await duplicateSnapshot(current, title: copyTitle(for: current.title)) { progress in
                     Task { @MainActor [weak self] in self?.operationProgress = progress }
                 }
-                projects.insert(copy, at: 0); select(copy.id); sort()
+                select(copy.id)
                 completed(copy)
             } catch is CancellationError {} catch { self.error = "Couldn’t duplicate the project. " + error.localizedDescription }
         }
+    }
+
+    func duplicateSnapshot(_ current: Project, title: String, progress: @escaping @Sendable (Double) -> Void) async throws -> Project {
+        let original = try hydrated(unsavedDrafts[current.id] ?? current)
+        let copy = try await ProjectArchive.duplicate(original, in: disk, title: title, progress: progress)
+        projects.insert(copy, at: 0); sort()
+        return copy
     }
 
     private func copyTitle(for title: String) -> String {

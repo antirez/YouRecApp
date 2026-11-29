@@ -7,6 +7,12 @@ struct CameraFraming: Equatable {
     var zoom: Double
     var center: CGPoint = middle
 
+    /// A frame already mirrored by the capture connection turns in the opposite
+    /// direction when expressed in another set of axes.
+    static func rotation(from source: CGFloat, to destination: CGFloat, sourceMirrored: Bool) -> CGFloat {
+        (destination - source) * (sourceMirrored ? -1 : 1)
+    }
+
     static func oriented(_ point: CGPoint, angle: CGFloat, mirrored: Bool) -> CGPoint {
         let quarter = (Int((angle / 90).rounded()) % 4 + 4) % 4
         var result: CGPoint

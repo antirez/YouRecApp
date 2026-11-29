@@ -232,7 +232,7 @@ struct DeferredProjectHistory {
 }
 
 struct Project: Codable, Identifiable {
-    static let latestReadableSchema = 16
+    static let latestReadableSchema = 17
     private enum CodingKeys: String, CodingKey {
         case automaticCanvasVersion, exportSettings, schemaVersion, id, title, createdAt, updatedAt, sources, history, historyCursor, recordingHistoryVersion, recordingInsertion, recordingInsertionStep, recordingSite, snapshots, snapshotFiles, captureLedger
     }
@@ -328,6 +328,10 @@ struct Project: Codable, Identifiable {
             return clip.crop?.motion != nil || clip.color?.motion != nil || (clip.images ?? []).contains { $0.motion != nil }
                 || (clip.videoEffects ?? []).contains { $0.motion != nil }
         }) || state.timeline.placements.contains(where:{ $0.videos.values.contains { $0.motion != nil } }) { schemaVersion = max(schemaVersion,12) }
+        if state.timeline.audio.contains(where: { $0.speed != nil }) ||
+            state.timeline.video.contains(where: { $0.content.speed.map { !(0.25...4).contains($0.rate) } ?? false }) {
+            schemaVersion = max(schemaVersion, 17)
+        }
         if state.timeline.subtitles != nil { schemaVersion = max(schemaVersion, 8) }
         if state.timeline.video.contains(where: { $0.content.colorRegions != nil }) { schemaVersion = max(schemaVersion, 13) }
         if state.timeline.video.contains(where: { $0.content.texts?.contains(where: { $0.labelHeadline != nil }) == true }) {
@@ -509,7 +513,7 @@ struct Project: Codable, Identifiable {
                           clip.start.isFinite, clip.end.isFinite, clip.start >= 0,
                           clip.end > clip.start, clip.end <= source.duration + 0.001
                     else { throw ProjectError.invalidDocument }
-                    guard clip.rate.isFinite, (0.125...6).contains(clip.rate), clip.duration > 0, (clip.speed.map { $0.rate.isFinite && (0.25...4).contains($0.rate) } ?? true) else { throw ProjectError.invalidDocument }
+                    guard SpeedSettings.playbackRates.contains(clip.rate), clip.duration > 0, clip.speed?.valid != false else { throw ProjectError.invalidDocument }
                     if let frozen = clip.frozenFrame {
                         guard frozen.valid, frozen.sourceTime >= clip.start, frozen.sourceTime < clip.end,
                               clip.videoEffects?.contains(where: { $0.kind == .freezeFrame }) == true else { throw ProjectError.invalidDocument }

@@ -305,13 +305,23 @@ final class EditorController: ObservableObject {
         restoreAudition(); pause(); install(nil); job?.cancel(); loadedClips = nil; loadedEdit = nil
         originalItem = nil; processedItem = nil; cacheLease = nil; auditionLease = nil
     }
+    private var readingMovingClock: Bool {
+        player.rate != 0 && !seekInFlight && pendingSeek == nil && !scrubbing && !auditioning && listenReturn == nil && cutRefresh == nil
+    }
+    private var playerEditTime: Double {
+        let time = player.currentTime().seconds
+        return time.isFinite ? min(playbackRange.upperBound, max(playbackRange.lowerBound, time)) : playhead
+    }
+    /// Use the transport clock for edit commands. The published playhead is also
+    /// used to draw the timeline and only refreshes thirty times per second.
+    var editPoint: Double { readingMovingClock ? playerEditTime : stationaryPlayhead }
+
     func pause() {
-        if player.rate != 0, !seekInFlight, pendingSeek == nil, !scrubbing, !auditioning, listenReturn == nil {
-            let time = player.currentTime().seconds
-            if time.isFinite { playhead = min(playbackRange.upperBound, max(playbackRange.lowerBound, time)) }
-        }
+        let latch = readingMovingClock
         resumeAfterSeek = false
-        player.pause(); playing = false
+        player.pause()
+        if latch { playhead = playerEditTime }
+        playing = false
         installPreparedEffects()
     }
     var applyingEffectsLabel: String {

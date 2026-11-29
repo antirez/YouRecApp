@@ -31,6 +31,7 @@ struct ToolsPanel: View {
     let selectRange: () -> Void
     var edit: (ToolRegion) -> Void = { _ in }
     let manageFonts: () -> Void
+    var remoteSettings: () -> Void = {}
     let sidebar: Bool
     private let picture: [VideoTool] = [.crop, .color, .videoEffects, .stabilize, .mirror, .speed]
     private let speech: [VideoTool] = [.enhanceAudio, .subtitles, .pauses, .censorAudio]
@@ -47,7 +48,7 @@ struct ToolsPanel: View {
                     }
                 }
                 if !canAdjust { media }
-                group("Picture", tools: picture)
+                group("Picture & timing", tools: picture)
                 group("Overlays", tools: [.text, .image], detail: overlayScope)
                 group("Audio & speech", tools: speech)
                 if canAdjust { media }
@@ -98,6 +99,14 @@ struct ToolsPanel: View {
                         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
                 }.buttonStyle(.plain).accessibilityIdentifier("tools.settings.fonts")
                     .accessibilityHint("Import and remove fonts for text and subtitles.")
+                Button(action: remoteSettings) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "network").frame(width: 28)
+                        Text("AI Server").font(.subheadline.weight(.semibold))
+                        Spacer(); Image(systemName: "chevron.right").font(.caption)
+                    }.padding(.horizontal, 12).frame(minHeight: 48)
+                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+                }.buttonStyle(.plain).accessibilityIdentifier("tools.aiServer")
                 Text("Hold a setting for an explanation.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -171,7 +180,18 @@ struct ToolsPanel: View {
             }.padding(.horizontal, sidebar ? 8 : 12)
                 .frame(maxWidth: .infinity, minHeight: sidebar ? 44 : 54)
                 .background(tool.tint.opacity(sidebar ? 0.13 : 0.09), in: RoundedRectangle(cornerRadius: sidebar ? 9 : 14))
-        }.buttonStyle(.plain).disabled((!canAdjust && ![.addVideo, .addAudio].contains(tool)) || ([.enhanceAudio, .censorAudio].contains(tool) && !hasAudio) || (tool == .subtitles && !canTranscribe) || (![.addVideo, .addAudio, .censorAudio, .enhanceAudio, .subtitles].contains(tool) && !hasVideo)).accessibilityIdentifier("tools." + tool.rawValue).accessibilityHint(tool.detail)
+        }.buttonStyle(.plain).disabled(!canChoose(tool))
+            .accessibilityIdentifier("tools." + tool.rawValue).accessibilityHint(tool.detail)
+    }
+    private func canChoose(_ tool: VideoTool) -> Bool {
+        if tool == .addVideo || tool == .addAudio { return true }
+        guard canAdjust else { return false }
+        switch tool {
+        case .speed: return hasVideo || hasAudio
+        case .enhanceAudio, .censorAudio: return hasAudio
+        case .subtitles: return canTranscribe
+        default: return hasVideo
+        }
     }
     private func settingCard(_ title: String, symbol: String, value: Binding<Bool>, identifier: String, hint: String, explanation: String) -> some View {
         Button {
@@ -221,6 +241,14 @@ final class ToolWorkspace: ObservableObject {
     let player = AVPlayer()
     @Published var level: StabilizationLevel = .standard
     @Published var rate = 1.0
+    @Published private(set) var mixedSpeeds = false
+
+    func selectSpeed(_ value: Double) {
+        let needsPreview = mixedSpeeds && rate == value
+        mixedSpeeds = false
+        rate = value
+        if needsPreview { rebuild() }
+    }
     @Published var look: ColorLook = .natural
     @Published var amount = 1.0
     @Published var importedLUT: ImportedLUT?
@@ -537,6 +565,7 @@ final class ToolWorkspace: ObservableObject {
     var cutCount: Int { state().clips.filter { scopedIDs.contains($0.id) }.reduce(0) { $0 + ($1.pauses?.cuts.count ?? 0) } }
     // Keep split UUIDs stable throughout a draft, including pause-choice IDs.
     private var scopedState: EditState
+    private var speedSelection = TimelineSelection()
     private var scopedIDs: Set<UUID>
     init(project: Project, folder: URL, request: ToolRequest, position: Double) {
         self.project = project; self.folder = folder; self.request = request
@@ -551,7 +580,11 @@ final class ToolWorkspace: ObservableObject {
         timing = EditorRangeTiming(range: request.range, bounds: bounds)
         effectID = request.effectID ?? UUID()
         let scoped: (EditState, Set<UUID>)
-        if request.targets != nil && ![.text, .image, .color].contains(request.tool) { scoped = request.videoScope(in: project.edit) }
+        if request.tool == .speed {
+            let result = request.speedScope(in: project.edit)
+            speedSelection = result.selection
+            scoped = (EditState(timeline: result.timeline, outputSize: project.edit.outputSize), result.selection.video)
+        } else if request.targets != nil && ![.text, .image, .color].contains(request.tool) { scoped = request.videoScope(in: project.edit) }
         else if let ids = request.clipIDs { scoped = (project.edit, ids) }
         else if [.text, .image, .color].contains(request.tool) {
             scoped = (project.edit, Set(project.edit.layout.placements.filter { $0.start < request.range.upperBound && $0.end > request.range.lowerBound }.map { $0.clip.id }))
@@ -564,7 +597,14 @@ final class ToolWorkspace: ObservableObject {
         let clip = scoped.0.clips.first { scoped.1.contains($0.id) }
         level = clip?.stabilization?.level ?? .standard
         let existingGrade = clip?.visibleGrades.first { $0.grade.id == request.effectID }?.grade ?? clip?.color
-        rate = clip?.speed?.rate ?? 1; look = existingGrade?.look ?? .natural; amount = existingGrade?.amount ?? 1
+        if request.tool == .speed {
+            let pictures = scoped.0.timeline.video.filter { speedSelection.video.contains($0.id) && $0.content.frozenFrame == nil }
+            let sounds = scoped.0.timeline.audio.filter { speedSelection.audio.contains($0.id) && $0.followsVideo == nil }
+            let rates = Set(pictures.map { $0.content.speed?.rate ?? 1 } + sounds.map(\.independentRate))
+            mixedSpeeds = rates.count > 1
+            rate = rates.count == 1 ? rates.first ?? 1 : 1
+        }
+        look = existingGrade?.look ?? .natural; amount = existingGrade?.amount ?? 1
         importedLUT = existingGrade?.imported; exposure = existingGrade?.exposure ?? 0
         warmth = existingGrade?.warmth ?? 0; tint = existingGrade?.tint ?? 0
         highlights = existingGrade?.highlights ?? 0; localRecovery = existingGrade?.localRecovery ?? 0
@@ -771,6 +811,13 @@ final class ToolWorkspace: ObservableObject {
         return edit
     }
     func state(removing: Bool = false, forPreview: Bool = false) -> EditState {
+        if request.tool == .speed {
+            if mixedSpeeds && !removing { return forPreview ? scopedState : project.edit }
+            var edit = scopedState
+            let value = removing || rate == 1 ? nil : SpeedSettings(id: effectID, rate: rate)
+            edit.timeline.setSpeed(value, selection: speedSelection, removingOnly: removing ? request.effectID : nil)
+            return !forPreview && edit == scopedState ? project.edit : edit
+        }
         if request.tool == .pauses {
             if removing { return uncutPauseState }
             if let pauseDraft { return pauseDraft }
@@ -835,8 +882,7 @@ final class ToolWorkspace: ObservableObject {
         var edit = scopedState
         for index in edit.clips.indices where scopedIDs.contains(edit.clips[index].id) {
             switch request.tool {
-            case .speed: edit.clips[index].speed = removing || rate == 1 ? nil : SpeedSettings(id: effectID, rate: rate)
-            case .color: break
+            case .speed, .color: break
             case .stabilize:
                 if removing || level == .off { edit.clips[index].stabilization = nil }
                 else { var value = edit.clips[index].stabilizing(level); value.id = effectID; edit.clips[index].stabilization = value }
@@ -853,6 +899,11 @@ final class ToolWorkspace: ObservableObject {
         var candidate = project
         var edit = state(removing: original, forPreview: true)
         if !isOverlay { edit = request.previewState(edit, in: project.edit) }
+        if request.tool == .speed {
+            edit.timeline = edit.timeline.clipboardFragment(speedSelection, keepGaps: false).timeline
+            candidate.history = [edit]; candidate.historyCursor = 0
+            return candidate
+        }
         if previewsTimelineRange {
             // Preserve transitions, gaps, underlying captions and layer placement. The player's
             // seek and end bounds restrict playback to the selected title interval.
@@ -919,7 +970,7 @@ final class ToolWorkspace: ObservableObject {
                     try Task.checkCancellation()
                     logSourceCount = count; checkedColorSources = true
                 }
-                if projectCanvas == nil { projectCanvas = try await MediaRenderer.canvas(project: project, folder: folder) }
+                if projectCanvas == nil, !project.edit.timeline.video.isEmpty { projectCanvas = try await MediaRenderer.canvas(project: project, folder: folder) }
                 var plans: [UUID: StabilizationPlan] = [:]
                 if request.tool == .stabilize && !original && level != .off {
                     let clips = candidate.edit.clips.flatMap { clip -> [TimelineClip] in
@@ -1499,9 +1550,32 @@ struct ToolEditor: View {
                 Text("Framing can change at the edges of this selection.").font(.caption).foregroundStyle(.secondary)
             }
         case .speed:
-            Text("\(model.rate.formatted(.number.precision(.fractionLength(0...2))))×").font(.largeTitle.monospacedDigit().bold())
-            Slider(value: $model.rate, in: 0.25...4, step: 0.05).accessibilityLabel("Playback speed")
-            HStack(spacing: 6) { ForEach([0.5, 1, 1.5, 2], id: \.self) { rate in choice("\(rate.formatted())×", selected: abs(model.rate - rate) < 0.001) { model.rate = rate } } }
+            let percent = Int((model.rate * 100).rounded())
+            let rates = SpeedSettings.rates
+            HStack {
+                Text(verbatim: model.mixedSpeeds ? "Mixed" : "\(percent)%").font(.largeTitle.monospacedDigit().bold())
+                    .accessibilityIdentifier("tool.speed.percent")
+                Spacer()
+                Stepper("Speed by one percent", value: Binding(
+                    get: { percent }, set: { model.selectSpeed(Double($0) / 100) }
+                ), in: Int(rates.lowerBound * 100)...Int(rates.upperBound * 100)).labelsHidden()
+            }
+            // Normal speed is at the midpoint, with room for fine slow-motion adjustments.
+            Slider(value: Binding(get: {
+                let scale = model.rate < 1 ? -log(rates.lowerBound) : log(rates.upperBound)
+                return 0.5 + 0.5 * log(model.rate) / scale
+            }, set: { position in
+                let rate = position < 0.5 ? pow(rates.lowerBound, 1 - 2 * position) : pow(rates.upperBound, 2 * position - 1)
+                model.selectSpeed((rate * 100).rounded() / 100)
+            }), in: 0...1)
+                .accessibilityLabel("Playback speed").accessibilityValue(model.mixedSpeeds ? "Mixed speeds" : "\(percent) percent")
+                .accessibilityIdentifier("tool.speed.slider")
+            HStack(spacing: 6) {
+                ForEach([rates.lowerBound, 0.5, 1, 1.5, 2, rates.upperBound], id: \.self) { rate in
+                    choice("\(rate.formatted())×", selected: !model.mixedSpeeds && model.rate == rate) { model.selectSpeed(rate) }
+                        .accessibilityIdentifier("tool.speed.preset.\(Int((rate * 100).rounded()))")
+                }
+            }
             Text("Voice pitch is preserved. Text follows the footage, so its duration changes too. Slow motion repeats source frames.").font(.caption).foregroundStyle(.secondary)
         case .color:
             overlayTiming(width: width)
