@@ -25,6 +25,10 @@ fi
 ffmpeg -y -hide_banner -loglevel error -display_rotation 90 -i "$TEST_DIRECTORY/source.mp4" -c copy "$TEST_DIRECTORY/portrait.mp4"
 ffmpeg -y -hide_banner -loglevel error -i "$TEST_DIRECTORY/portrait.mp4" -f lavfi -i 'sine=frequency=500:sample_rate=48000:duration=4' -map 0:v -map 1:a -c:v copy -c:a aac -shortest "$TEST_DIRECTORY/next-scene.mp4"
 ffmpeg -y -hide_banner -loglevel error -i "$TEST_DIRECTORY/source.mp4" -af apad=pad_dur=0.12 -c:v copy -c:a aac "$TEST_DIRECTORY/audio-tail.mp4"
+if [[ "${1:-}" == "--export-audio-levels" ]]; then
+  ffmpeg -y -hide_banner -loglevel error -i "$TEST_DIRECTORY/source.mp4" -f lavfi -i 'sine=frequency=500:sample_rate=48000:duration=4' \
+    -map 0:v -map 1:a -map 0:a -filter:a:1 "volume=0:enable='lt(t,1)'" -c:v copy -c:a aac -disposition:a:0 0 -disposition:a:1 default -t 4 "$TEST_DIRECTORY/alternate-audio.mov"
+fi
 if [[ "${1:-}" == "--export-options" ]]; then
   # A different luminance on every successive frame exposes 30 fps duplication in a 60 fps file.
   ffmpeg -y -hide_banner -loglevel error -f lavfi -i "nullsrc=s=180x320:r=60:d=2,geq=lum='if(mod(N,2),190,45)':cb=128:cr=128" \

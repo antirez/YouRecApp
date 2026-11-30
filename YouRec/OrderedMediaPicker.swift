@@ -3,25 +3,26 @@ import Foundation
 import UniformTypeIdentifiers
 
 #if canImport(UIKit)
+import AVFoundation
 import SwiftUI
 import PhotosUI
 
 /// The private system picker hands out providers in selection order. Keeping
 /// the provider lets us ask for a different file representation on failure.
 struct OrderedMediaPicker: UIViewControllerRepresentable {
-    let picked: ([NSItemProvider]) -> Void
+    let picked: ([PHPickerResult]) -> Void
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        let picked: ([NSItemProvider]) -> Void
-        init(picked: @escaping ([NSItemProvider]) -> Void) { self.picked = picked }
+        let picked: ([PHPickerResult]) -> Void
+        init(picked: @escaping ([PHPickerResult]) -> Void) { self.picked = picked }
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            picked(results.map(\.itemProvider))
+            picked(results)
         }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(picked: picked) }
     func makeUIViewController(context: Context) -> PHPickerViewController {
-        var config = PHPickerConfiguration()
+        var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .any(of: [.images, .videos])
         config.selection = .ordered
         config.selectionLimit = 0
@@ -31,6 +32,53 @@ struct OrderedMediaPicker: UIViewControllerRepresentable {
         return picker
     }
     func updateUIViewController(_ picker: PHPickerViewController, context: Context) {}
+}
+
+extension ImportedPhotoMedia {
+    static func load(_ selection: PHPickerResult) async throws -> ImportedPhotoMedia {
+        let provider = selection.itemProvider
+        // The private picker also works without Photos library access.
+        let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if #available(iOS 18, macCatalyst 18, *), access == .authorized || access == .limited,
+           let id = selection.assetIdentifier,
+           let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject,
+           asset.mediaType == .video, asset.hasAdjustments {
+            let options = PHVideoRequestOptions()
+            options.version = .current
+            options.isNetworkAccessAllowed = true
+            let request = PickerFileRequest<AVAssetExportSession?>()
+            let session = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    guard request.begin(continuation) else { return }
+                    let manager = PHImageManager.default()
+                    let token = manager.requestExportSession(forVideo: asset, options: options,
+                                                             exportPreset: AVAssetExportPresetHEVCHighestQuality) { session, info in
+                        if let error = info?[PHImageErrorKey] as? Error { request.finish(.failure(error)) }
+                        else { request.finish(.success(session)) }
+                    }
+                    let progress = Progress(totalUnitCount: 1)
+                    progress.cancellationHandler = { manager.cancelImageRequest(token) }
+                    request.observe(progress)
+                }
+            } onCancel: { request.cancel() }
+            try Task.checkCancellation()
+            // Photos may supply a separate mix bound to the tracks of its edited
+            // asset. Render that session intact, including its video edits.
+            if let session, session.audioMix != nil {
+                try FileManager.default.createDirectory(at: transferDirectory, withIntermediateDirectories: true)
+                let url = transferDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+                do {
+                    try await session.export(to: url, as: .mov)
+                    try Task.checkCancellation()
+                    return ImportedPhotoMedia(url: url, originalName: provider.suggestedName ?? "Photos video", isPhoto: false)
+                } catch {
+                    try? FileManager.default.removeItem(at: url)
+                    throw error
+                }
+            }
+        }
+        return try await load(provider)
+    }
 }
 #endif
 
@@ -47,7 +95,7 @@ extension ImportedPhotoMedia {
         for inPlace in [false, true] {
             for type in candidates {
                 try Task.checkCancellation()
-                let request = PickerFileRequest()
+                let request = PickerFileRequest<ImportedPhotoMedia>()
                 do {
                     return try await withTaskCancellationHandler {
                         try await withCheckedThrowingContinuation { continuation in
@@ -98,13 +146,13 @@ private struct PickerTransferUnavailable: LocalizedError {
 
 /// Cancellation also releases the waiting task if an iCloud provider never
 /// calls back. The provider's temporary URL is consumed inside its callback.
-private final class PickerFileRequest: @unchecked Sendable {
+private final class PickerFileRequest<Value>: @unchecked Sendable {
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<ImportedPhotoMedia, Error>?
+    private var continuation: CheckedContinuation<Value, Error>?
     private var progress: Progress?
     private var cancelled = false
 
-    func begin(_ continuation: CheckedContinuation<ImportedPhotoMedia, Error>) -> Bool {
+    func begin(_ continuation: CheckedContinuation<Value, Error>) -> Bool {
         lock.lock()
         if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return false }
         self.continuation = continuation
@@ -125,7 +173,7 @@ private final class PickerFileRequest: @unchecked Sendable {
         if cancelled { throw CancellationError() }
     }
 
-    func finish(_ result: Result<ImportedPhotoMedia, Error>) {
+    func finish(_ result: Result<Value, Error>) {
         lock.lock()
         let waiting = continuation
         continuation = nil

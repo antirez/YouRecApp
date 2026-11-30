@@ -712,7 +712,8 @@ struct ExportSettings: Codable, Equatable, Sendable {
 }
 
 struct ExportReceipt: Codable, Identifiable {
-    var schemaVersion = 2
+    static let currentVersion = 4
+    var schemaVersion = Self.currentVersion
     var id = UUID()
     var createdAt = Date()
     let filename: String

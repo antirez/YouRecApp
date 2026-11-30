@@ -986,7 +986,7 @@ final class EditorController: ObservableObject {
         let ids = Set(project.edit.clips.map(\.sourceID)).union(project.edit.timeline.audio.map(\.sourceID))
         let sources = project.sources.filter { ids.contains($0.id) }
         return exports.first { receipt in
-            (receipt.settings ?? ExportSettings()) == project.exportSettings && receipt.edit == project.edit && receipt.sources.filter { ids.contains($0.id) } == sources
+            receipt.schemaVersion >= ExportReceipt.currentVersion && (receipt.settings ?? ExportSettings()) == project.exportSettings && receipt.edit == project.edit && receipt.sources.filter { ids.contains($0.id) } == sources
                 && FileManager.default.fileExists(atPath: folder.appendingPathComponent("Exports").appendingPathComponent(receipt.filename).path)
         }
     }

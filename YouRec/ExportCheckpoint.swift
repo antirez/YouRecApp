@@ -63,9 +63,8 @@ struct ExportCheckpoint {
         return retired
     }
 
-    // The old peak.json measured the entire movie and cannot identify a peak
-    // in an edited range. Its encoded audio and picture sections remain valid.
-    private var peakFile: URL { directory.appendingPathComponent("edited-audio-peak.json") }
+    // Rebuild audio and its measured peak from older track selections on resume.
+    private var peakFile: URL { directory.appendingPathComponent("edited-audio-peak-v3.json") }
     var measuredPeak: Float? {
         guard let data = try? Data(contentsOf: peakFile) else { return nil }
         return try? JSONDecoder().decode(Float.self, from: data)
@@ -94,7 +93,7 @@ struct ExportCheckpoint {
         return ExportProgress(.opening)
     }
 
-    private var audioFile: URL { directory.appendingPathComponent("sound.mp4") }
+    private var audioFile: URL { directory.appendingPathComponent("sound-v3.mp4") }
 
     func render(_ media: TimelineMedia, duration: CMTime, scratch: URL, output: URL, codec: ExportSettings.Codec, progress: @escaping @Sendable (ExportProgress) -> Void) async throws {
         let fullRange = CMTimeRange(start: .zero, duration: duration)

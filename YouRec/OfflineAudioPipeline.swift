@@ -36,7 +36,7 @@ enum OfflineAudioPipeline {
     // and their runtime versions are also encoded in each stage's settings.
     // OS build isolates Core ML backend changes, including resumed windows.
     static var cacheVersion: String {
-        "source-audio-v3|rnnoise-adapter-1|dfn3-stream-cpu-1|eq-1|lava-dsp-1|cpuAndGPU|\(StudioVoiceProcessor.contextFrames):\(StudioVoiceProcessor.margin)|\(ProcessInfo.processInfo.operatingSystemVersionString)"
+        "source-audio-v4|rnnoise-adapter-1|dfn3-stream-cpu-1|eq-1|lava-dsp-1|cpuAndGPU|\(StudioVoiceProcessor.contextFrames):\(StudioVoiceProcessor.margin)|\(ProcessInfo.processInfo.operatingSystemVersionString)"
     }
     static func process(input: URL, effects: [AudioEffect], output: URL, checkpoints: [URL] = [],
                         progress: @escaping (Double) -> Void) throws -> Float {

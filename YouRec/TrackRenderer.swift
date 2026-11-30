@@ -28,6 +28,8 @@ enum TrackRenderer {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return source.uuidString + "|" + ((try? encoder.encode(effects.filter(\.enabled)).base64EncodedString()) ?? "")
     }
+    private static var sourceSoundKey: UInt8 = 0
+
     static func timeline(project: Project, folder: URL, processedSources: [UUID: URL] = [:], processedRegions: [String: URL] = [:],
                          canvasSize: CGSize? = nil, framesPerSecond: Int = 30, stabilization: Bool = true, stabilizationPlans: [UUID: StabilizationPlan] = [:],
                          videoProgress: @escaping @Sendable (Double) -> Void = { _ in }, forceCustom: Bool = false,
@@ -193,6 +195,7 @@ enum TrackRenderer {
                                     processedSources: [UUID: URL], processedRegions: [String: URL], includeBackgroundAudio: Bool,
                                     previewRange: ClosedRange<Double>? = nil, processedWindows: [String: [AudioPreviewWindow]] = [:]) async throws -> AVAudioMix {
         var tracks: [AVMutableCompositionTrack] = [], ends: [EditTime] = [], envelopes: [[AudioEnvelopeSegment]] = []
+        var sourceSounds: [URL: (url: URL, lease: SourceCacheLease?)] = [:]
         var formats: [String] = []
         var preceding: [Int: (url: URL, sourceEnd: Double, rate: Double)] = [:]
         // Adjacent cuts usually read the same recording. Keep just the most
@@ -235,6 +238,12 @@ enum TrackRenderer {
                           let window = windows.first(where: { $0.range.lowerBound <= first.sourceStart + 0.00001 && $0.range.upperBound >= last.sourceEnd - 0.00001 }) else { throw AudioProcessingError.invalidFormat }
                     url = window.url
                     map.runs = map.runs.map { run in var run = run; run.sourceStart = max(0, run.sourceStart - window.range.lowerBound); run.sourceEnd -= window.range.lowerBound; return run }
+                }
+                if url == folder.appendingPathComponent(source.filename) {
+                    if sourceSounds[url] == nil {
+                        sourceSounds[url] = try await SourceMediaCache.shared.timelineSound(url, duration: source.duration, folder: folder)
+                    }
+                    if let sound = sourceSounds[url] { url = sound.url }
                 }
                 let slices = map.runs.map { EffectAudioRateSlice(start: $0.sourceStart, end: $0.sourceEnd, duration: $0.duration.seconds) }
                 let bake = !item.muted && map.runs.allSatisfy { !$0.silent } && EffectAudioRateRenderer.needsContinuousRender(slices)
@@ -303,6 +312,10 @@ enum TrackRenderer {
                         initialVolume: continuous ? envelopes[lane].last?.volume : nil, censors: timeline.censorSpans(for: item), volume: item.gain))
                 }
             }
+        }
+        let leases = sourceSounds.values.compactMap { $0.lease }
+        if !leases.isEmpty {
+            objc_setAssociatedObject(composition, &sourceSoundKey, leases, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
         var parameters: [AVAudioMixInputParameters] = []
         for (i, track) in tracks.enumerated() {

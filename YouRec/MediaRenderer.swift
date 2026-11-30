@@ -1,3 +1,4 @@
+import Cinematic
 @preconcurrency import AVFoundation
 import Foundation
 import Accelerate
@@ -529,17 +530,50 @@ enum MediaRenderer {
         return CGSize(width: (abs(bounds.width) / 2).rounded() * 2, height: (abs(bounds.height) / 2).rounded() * 2)
     }
 
-    private static func audioReader(_ asset: AVAsset, mix: AVAudioMix? = nil) async throws -> (AVAssetReader, AVAssetReaderAudioMixOutput)? {
-        let tracks = try await asset.loadTracks(withMediaType: .audio)
+    // Resolve alternatives on a source movie only. Composition tracks are
+    // independent timeline lanes and must all participate in the final mix.
+    static func sourceAudioOutput(_ asset: AVAsset, mix: AVAudioMix? = nil) async throws -> AVAssetReaderAudioMixOutput? {
+        var tracks = try await asset.loadTracks(withMediaType: .audio)
         guard !tracks.isEmpty else { return nil }
-        let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
+        var audioMix = mix
+        var settings: [String: Any] = [:]
+        if asset is AVURLAsset, mix == nil {
+            var selected = tracks[0]
+            if tracks.count > 1 {
+                for track in tracks where try await track.load(.isEnabled) {
+                    selected = track
+                    break
+                }
+            }
+            tracks = [selected]
+            if #available(iOS 26, macOS 26, macCatalyst 26, *),
+               CNAssetSpatialAudioInfo.isSupported,
+               await CNAssetSpatialAudioInfo.assetContainsSpatialAudio(asset: asset) {
+                let info = try await CNAssetSpatialAudioInfo(asset: asset)
+                // A delivered stereo rendition can already contain the Photos edit.
+                // Use it when the spatial metadata requests no further processing.
+                if info.defaultRenderingStyle != .standard || selected.trackID == info.defaultSpatialAudioTrack.trackID {
+                    tracks = [info.defaultSpatialAudioTrack]
+                    audioMix = info.audioMix(effectIntensity: info.defaultEffectIntensity, renderingStyle: info.defaultRenderingStyle)
+                    settings = info.assetReaderOutputSettings(for: .stereo)
+                }
+            }
+        }
+        // Preserve Apple's stereo layout and request the PCM format consumed by YouRec.
+        settings.merge([
             AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
             AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 32,
             AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false
-        ])
-        output.audioMix = mix
+        ]) { _, requested in requested }
+        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: settings)
+        output.audioMix = audioMix
+        return output
+    }
+
+    private static func audioReader(_ asset: AVAsset, mix: AVAudioMix? = nil) async throws -> (AVAssetReader, AVAssetReaderAudioMixOutput)? {
+        guard let output = try await sourceAudioOutput(asset, mix: mix) else { return nil }
+        let reader = try AVAssetReader(asset: asset)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw ProjectError.invalidMedia }
         reader.add(output)

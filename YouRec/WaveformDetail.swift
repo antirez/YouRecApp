@@ -37,11 +37,11 @@ actor WaveformDetailCache {
         let start = Double(index) * WaveformTile.seconds
         let asset = AVURLAsset(url: url)
         let reader = try AVAssetReader(asset: asset)
-        let tracks = try await asset.loadTracks(withMediaType: .audio)
         let count = Int(WaveformTile.seconds * WaveformTile.binsPerSecond)
         var low = [Float](repeating: 0, count: count), high = low
-        guard !tracks.isEmpty else { return WaveformTile(start: start, low: low, high: high) }
-        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false])
+        guard let output = try await MediaRenderer.sourceAudioOutput(asset) else {
+            return WaveformTile(start: start, low: low, high: high)
+        }
         output.alwaysCopiesSampleData = false; reader.add(output)
         reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 48000), duration: CMTime(seconds: WaveformTile.seconds, preferredTimescale: 48000))
         guard reader.startReading() else { throw reader.error ?? ProjectError.invalidMedia }

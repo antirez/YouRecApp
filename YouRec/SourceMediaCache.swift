@@ -181,10 +181,40 @@ actor SourceMediaCache {
         try? excluded.setResourceValues(values)
         return cache
     }
+    /// Materialize alternate or spatial sound before inserting it into a composition,
+    /// where the original track associations and Audio Mix metadata are no longer available.
+    func timelineSound(_ url: URL, duration: Double, folder: URL) async throws -> (url: URL, lease: SourceCacheLease?) {
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        if tracks.count < 2 {
+            guard let track = tracks.first,
+                  try await track.load(.formatDescriptions).contains(where: { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatAPAC })
+            else { return (url, nil) }
+        }
+        let identity = try await fingerprint(url) + "|source-mix-v1|" + ProcessInfo.processInfo.operatingSystemVersionString + "|" + String(duration)
+        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let cache = try cacheFolder(folder)
+        let destination = cache.appendingPathComponent(key + ".caf")
+        while building.contains(destination) { try await Task.sleep(for: .milliseconds(50)) }
+        try Task.checkCancellation()
+        building.insert(destination)
+        defer { building.remove(destination) }
+        if !FileManager.default.fileExists(atPath: destination.path) {
+            try prune(cache, reserving: Int64(ceil(duration * 48000 * 8)))
+            let temp = cache.appendingPathComponent(UUID().uuidString + ".working.caf")
+            defer { try? FileManager.default.removeItem(at: temp) }
+            _ = try await MediaRenderer.processedAudio(asset: asset, duration: duration, effects: [], outputURL: temp) { _ in }
+            try Task.checkCancellation()
+            try FileManager.default.moveItem(at: temp, to: destination)
+        }
+        pin(destination)
+        return (destination, SourceCacheLease([destination]))
+    }
+
     func waveform(source: SourceMedia, folder: URL, processed: URL? = nil, needsRMS: Bool = false, needsSpeech: Bool = false,
                   progress: (@Sendable (Double) -> Void)? = nil) async throws -> SourceWaveform {
         let url = processed ?? folder.appendingPathComponent(source.filename)
-        let key = try await fingerprint(url) + "-wave-v2"
+        let key = try await fingerprint(url) + "-wave-v3"
         func usable(_ wave: SourceWaveform) -> Bool {
             wave.duration == source.duration && (!needsRMS || wave.rms?.count == wave.peaks.count)
                 && (!needsSpeech || wave.speech?.count == wave.peaks.count)
@@ -324,7 +354,9 @@ actor SourceMediaCache {
         let cache = try cacheFolder(folder), encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         for key in requests.keys.sorted() {
             let request = requests[key]!, sourceURL = folder.appendingPathComponent(request.source.filename)
-            let asset = AVURLAsset(url: sourceURL)
+            let sound = try await timelineSound(sourceURL, duration: request.source.duration, folder: folder)
+            defer { withExtendedLifetime(sound.lease) {} }
+            let asset = AVURLAsset(url: sound.url)
             guard let track = try await asset.loadTracks(withMediaType: .audio).first else { continue }
             let info = try sourceURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             for span in request.spans {

@@ -481,6 +481,29 @@ func trackMediaTests(root: URL) async throws {
 
 
 func exportAudioLevelTests(root: URL) async throws {
+    var alternate = Project(title: "Enabled soundtrack")
+    alternate.append(SourceMedia(filename: "alternate-audio.mov", duration: 4))
+    let alternateCheckpoint = ExportCheckpoint(folder: root)
+    try alternateCheckpoint.prepare(alternate)
+    let alternateMovie = root.appendingPathComponent("alternate-export.mp4")
+    _ = try await MediaRenderer.render(project: alternate, folder: root, destination: alternateMovie, checkpoint: alternateCheckpoint) { _ in }
+    let peak = try await ExportAudioLevel.peak(asset: AVURLAsset(url: alternateMovie), mix: nil, duration: 4)
+    let early = try await ExportAudioLevel.peak(asset: AVURLAsset(url: alternateMovie), mix: nil, duration: 4,
+                                                ranges: [EditInterval(0.2...0.8)])
+    try require(peak > 0.05 && early < 0.001, "Export preserves the enabled track’s quiet introduction and later tone")
+    let sourceWave = try await SourceMediaCache.shared.waveform(source: alternate.sources[0], folder: root)
+    try require(sourceWave.peak(at: 0.5) < 0.001 && sourceWave.peak(at: 2) > 0.05, "Source waveform uses the same soundtrack")
+    var enhanced = alternate.edit
+    enhanced.timeline.enhance([AudioEffect(kind: .gain, amount: 6)], selection: enhanced.timeline.entireSelection())
+    alternate.commit(enhanced)
+    let preview = try await SourceMediaCache.shared.prepared(project: alternate, folder: root, audioPreviewRange: 0...4) { _ in }
+    let previewEarly = try await ExportAudioLevel.peak(asset: preview.media.composition, mix: preview.media.audioMix,
+                                                       duration: 4, ranges: [EditInterval(0.2...0.8)])
+    let previewTone = try await ExportAudioLevel.peak(asset: preview.media.composition, mix: preview.media.audioMix,
+                                                      duration: 4, ranges: [EditInterval(1.5...2)])
+    try require(previewEarly < 0.001 && previewTone > 0.1, "Enhancement preview applies gain to the enabled soundtrack")
+    try alternateCheckpoint.discard()
+
     let folder = root.appendingPathComponent("export-audio-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     try FileManager.default.copyItem(at: root.appendingPathComponent("source.mp4"), to: folder.appendingPathComponent("source.mp4"))
