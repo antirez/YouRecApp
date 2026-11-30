@@ -195,9 +195,10 @@ enum TrackRenderer {
                                     processedSources: [UUID: URL], processedRegions: [String: URL], includeBackgroundAudio: Bool,
                                     previewRange: ClosedRange<Double>? = nil, processedWindows: [String: [AudioPreviewWindow]] = [:]) async throws -> AVAudioMix {
         var tracks: [AVMutableCompositionTrack] = [], ends: [EditTime] = [], envelopes: [[AudioEnvelopeSegment]] = []
-        var sourceSounds: [URL: (url: URL, lease: SourceCacheLease?)] = [:]
+        var soundLeases: [SourceCacheLease] = []
+        var lastSound: (url: URL, asset: AVURLAsset, selection: MediaRenderer.Soundtrack)?
         var formats: [String] = []
-        var preceding: [Int: (url: URL, sourceEnd: Double, rate: Double)] = [:]
+        var preceding: [Int: (url: URL, trackID: CMPersistentTrackID, sourceEnd: Double, rate: Double)] = [:]
         // Adjacent cuts usually read the same recording. Keep just the most
         // recent asset so a large project needn't hold every source open.
         var lastAsset: AVURLAsset?
@@ -239,83 +240,115 @@ enum TrackRenderer {
                     url = window.url
                     map.runs = map.runs.map { run in var run = run; run.sourceStart = max(0, run.sourceStart - window.range.lowerBound); run.sourceEnd -= window.range.lowerBound; return run }
                 }
-                if url == folder.appendingPathComponent(source.filename) {
-                    if sourceSounds[url] == nil {
-                        sourceSounds[url] = try await SourceMediaCache.shared.timelineSound(url, duration: source.duration, folder: folder)
-                    }
-                    if let sound = sourceSounds[url] { url = sound.url }
+                var sourceAsset = asset(for: url)
+                let selection: MediaRenderer.Soundtrack
+                if let lastSound, lastSound.url == url {
+                    selection = lastSound.selection
+                    sourceAsset = lastSound.asset
+                } else {
+                    selection = try await MediaRenderer.soundtrack(sourceAsset)
+                    lastSound = (url, sourceAsset, selection)
                 }
-                let slices = map.runs.map { EffectAudioRateSlice(start: $0.sourceStart, end: $0.sourceEnd, duration: $0.duration.seconds) }
-                let bake = !item.muted && map.runs.allSatisfy { !$0.silent } && EffectAudioRateRenderer.needsContinuousRender(slices)
-                let inputURL = bake ? try await EffectAudioRateRenderer.shared.render(url: url, slices: slices, folder: folder, outputDuration: time(b - a), retainedBy: composition) : url
-                guard let sourceTrack = try await asset(for: inputURL).loadTracks(withMediaType: .audio).first else { continue }
-                let descriptions = try await sourceTrack.load(.formatDescriptions)
-                let format = descriptions.map { description -> String in
-                    guard let audio = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { return "unknown" }
-                    return "\(audio.mFormatID):\(audio.mSampleRate):\(audio.mChannelsPerFrame):\(audio.mFormatFlags)"
-                }.joined(separator: "|")
-                // Do not change an audio tap's input format halfway through a
-                // lane. AAC camera audio and stereo processed PCM can otherwise
-                // stall AVAssetReader when a scoped enhancement starts/ends.
-                let lane: Int
-                let onset = item.start + a
-                let free = ends.indices.first { lane in
-                    guard ends[lane] <= onset, formats[lane] == format else { return false }
-                    guard ends[lane] == onset, let prior = preceding[lane], let first = slices.first,
-                          abs(prior.rate - 1) > 0.00001 || abs(first.rate - 1) > 0.00001 else { return true }
-                    // A spectral processor carries audio across adjacent segments on
-                    // one track. Give a discontinuous, retimed cut a fresh processor;
-                    // otherwise it can mute the start of the incoming passage.
-                    return prior.url == inputURL && abs(first.start - prior.sourceEnd) < 0.00001 && abs(first.rate - prior.rate) < 0.00001
+                var sourceTracks = selection.tracks
+                guard !sourceTracks.isEmpty else { continue }
+                func rateSlices() -> [EffectAudioRateSlice] {
+                    map.runs.map { EffectAudioRateSlice(start: $0.sourceStart, end: $0.sourceEnd, duration: $0.duration.seconds) }
                 }
-                if let free { lane = free }
-                else {
-                    guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw ProjectError.invalidMedia }
-                    lane = tracks.count; tracks.append(track); ends.append(.zero); envelopes.append([]); formats.append(format)
+                var slices = rateSlices()
+                let bake = map.runs.allSatisfy { !$0.silent } && EffectAudioRateRenderer.needsContinuousRender(slices)
+                // The pitch renderer reads one track. Feed it the selected mix
+                // when it would otherwise read a different soundtrack.
+                var needsPCM = selection.mix != nil
+                if bake && !needsPCM {
+                    let first = try await sourceAsset.loadTracks(withMediaType: .audio).first
+                    needsPCM = sourceTracks.count > 1 || sourceTracks[0].trackID != first?.trackID
                 }
-                ends[lane] = item.start + b
-                let available = try await sourceTrack.load(.timeRange)
-                if bake { try tracks[lane].insertTimeRange(CMTimeRange(start: .zero, duration: time(b - a)), of: sourceTrack, at: time(item.start + a)) }
-                var cursor = item.start + a
-                for run in map.runs {
-                    defer { cursor = cursor + run.duration }
-                    guard !run.silent, !item.muted else { continue }
-                    let sourceRange = CMTimeRange(start: TransitionRenderer.time(run.sourceStart), end: TransitionRenderer.time(run.sourceEnd))
-                    if !bake {
-                        try EffectAudioInsertion.insert(sourceRange, of: sourceTrack, into: tracks[lane], at: time(cursor), duration: time(run.duration),
-                            retime: abs(sourceRange.duration.seconds - run.duration.seconds) > 0.00001, available: available)
+                if needsPCM, let start = slices.map(\.start).min(), let end = slices.map(\.end).max(), end > start {
+                    let sound = try await SourceMediaCache.shared.renderedSound(sourceAsset, range: start...end, folder: folder)
+                    soundLeases.append(sound.lease)
+                    url = sound.url
+                    map.runs = map.runs.map { run in
+                        var local = run
+                        local.sourceStart -= start
+                        local.sourceEnd -= start
+                        return local
                     }
-                    let incoming = timeline.transitions.first { $0.incoming == item.followsVideo && item.followsVideo != nil }
-                    let outgoing = timeline.transitions.first { $0.outgoing == item.followsVideo && item.followsVideo != nil }
-                    func ramp(_ relation: TimelineTransition?, incoming: Bool) -> ClosedRange<Double>? {
-                        guard let relation else { return nil }
-                        let edge = relation.outgoing == nil ? -1 : relation.incoming == nil ? 1 : 0
-                        let timing = TransitionTiming(relation.settings, factor: relation.factor, edge: edge)
-                        let range = incoming ? timing.audioIn : timing.audioOut
-                        return (relation.origin.seconds + range.lowerBound)...(relation.origin.seconds + range.upperBound)
+                    slices = rateSlices()
+                    sourceTracks = try await asset(for: url).loadTracks(withMediaType: .audio)
+                }
+                let inputURL: URL
+                if bake {
+                    inputURL = try await EffectAudioRateRenderer.shared.render(url: url, slices: slices, folder: folder, outputDuration: time(b - a), retainedBy: composition)
+                    sourceTracks = try await asset(for: inputURL).loadTracks(withMediaType: .audio)
+                } else { inputURL = url }
+                for sourceTrack in sourceTracks {
+                    let descriptions = try await sourceTrack.load(.formatDescriptions)
+                    let format = descriptions.map { description -> String in
+                        guard let audio = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { return "unknown" }
+                        return "\(audio.mFormatID):\(audio.mSampleRate):\(audio.mChannelsPerFrame):\(audio.mFormatFlags)"
+                    }.joined(separator: "|")
+                    // Do not change an audio tap's input format halfway through a
+                    // lane. AAC camera audio and stereo processed PCM can otherwise
+                    // stall AVAssetReader when a scoped enhancement starts/ends.
+                    let lane: Int
+                    let onset = item.start + a
+                    let free = ends.indices.first { lane in
+                        guard ends[lane] <= onset, formats[lane] == format else { return false }
+                        guard ends[lane] == onset, let prior = preceding[lane], let first = slices.first,
+                              abs(prior.rate - 1) > 0.00001 || abs(first.rate - 1) > 0.00001 else { return true }
+                        // A spectral processor carries audio across adjacent segments on
+                        // one track. Give a discontinuous, retimed cut a fresh processor;
+                        // otherwise it can mute the start of the incoming passage.
+                        return prior.url == inputURL && prior.trackID == sourceTrack.trackID && abs(first.start - prior.sourceEnd) < 0.00001 && abs(first.rate - prior.rate) < 0.00001
                     }
-                    let rate = bake ? 1 : (run.sourceEnd - run.sourceStart) / run.duration.seconds
-                    let incomingRamp = ramp(incoming, incoming: true), outgoingRamp = ramp(outgoing, incoming: false)
-                    let continuous: Bool
-                    if let prior = preceding[lane], let envelope = envelopes[lane].last {
-                        continuous = abs(envelope.end - cursor.seconds) < 1 / Double(EditTime.scale)
-                            && prior.url == inputURL && abs(prior.sourceEnd - run.sourceStart) < 0.00001
-                            && abs(prior.rate - rate) < 0.00001
-                            && envelope.outRamp == outgoingRamp && envelope.inRamp == incomingRamp
-                    } else { continuous = false }
-                    if continuous { envelopes[lane][envelopes[lane].count - 1].fadeOut = 0 }
-                    preceding[lane] = (inputURL, run.sourceEnd, rate)
-                    envelopes[lane].append(AudioEnvelopeSegment(start: cursor.seconds, end: (cursor + run.duration).seconds, fadeIn: continuous ? 0 : 0.008, fadeOut: 0.008,
-                        clipStart: item.start.seconds, clipEnd: item.end.seconds, transitionIn: 0, transitionOut: 0,
-                        inRamp: incomingRamp, outRamp: outgoingRamp, userFadeIn: item.fadeIn, userFadeOut: item.fadeOut, owner: item.id,
-                        initialOwner: continuous ? envelopes[lane].last?.owner : nil,
-                        initialVolume: continuous ? envelopes[lane].last?.volume : nil, censors: timeline.censorSpans(for: item), volume: item.gain))
+                    if let free { lane = free }
+                    else {
+                        guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw ProjectError.invalidMedia }
+                        lane = tracks.count; tracks.append(track); ends.append(.zero); envelopes.append([]); formats.append(format)
+                    }
+                    ends[lane] = item.start + b
+                    let available = try await sourceTrack.load(.timeRange)
+                    if bake { try tracks[lane].insertTimeRange(CMTimeRange(start: .zero, duration: time(b - a)), of: sourceTrack, at: time(item.start + a)) }
+                    var cursor = item.start + a
+                    for run in map.runs {
+                        defer { cursor = cursor + run.duration }
+                        guard !run.silent, !item.muted else { continue }
+                        let sourceRange = CMTimeRange(start: TransitionRenderer.time(run.sourceStart), end: TransitionRenderer.time(run.sourceEnd))
+                        if !bake {
+                            try EffectAudioInsertion.insert(sourceRange, of: sourceTrack, into: tracks[lane], at: time(cursor), duration: time(run.duration),
+                                retime: abs(sourceRange.duration.seconds - run.duration.seconds) > 0.00001, available: available)
+                        }
+                        let incoming = timeline.transitions.first { $0.incoming == item.followsVideo && item.followsVideo != nil }
+                        let outgoing = timeline.transitions.first { $0.outgoing == item.followsVideo && item.followsVideo != nil }
+                        func ramp(_ relation: TimelineTransition?, incoming: Bool) -> ClosedRange<Double>? {
+                            guard let relation else { return nil }
+                            let edge = relation.outgoing == nil ? -1 : relation.incoming == nil ? 1 : 0
+                            let timing = TransitionTiming(relation.settings, factor: relation.factor, edge: edge)
+                            let range = incoming ? timing.audioIn : timing.audioOut
+                            return (relation.origin.seconds + range.lowerBound)...(relation.origin.seconds + range.upperBound)
+                        }
+                        let rate = bake ? 1 : (run.sourceEnd - run.sourceStart) / run.duration.seconds
+                        let incomingRamp = ramp(incoming, incoming: true), outgoingRamp = ramp(outgoing, incoming: false)
+                        let continuous: Bool
+                        if let prior = preceding[lane], let envelope = envelopes[lane].last {
+                            continuous = abs(envelope.end - cursor.seconds) < 1 / Double(EditTime.scale)
+                                && prior.url == inputURL && prior.trackID == sourceTrack.trackID && abs(prior.sourceEnd - run.sourceStart) < 0.00001
+                                && abs(prior.rate - rate) < 0.00001
+                                && envelope.outRamp == outgoingRamp && envelope.inRamp == incomingRamp
+                        } else { continuous = false }
+                        if continuous { envelopes[lane][envelopes[lane].count - 1].fadeOut = 0 }
+                        preceding[lane] = (inputURL, sourceTrack.trackID, run.sourceEnd, rate)
+                        envelopes[lane].append(AudioEnvelopeSegment(start: cursor.seconds, end: (cursor + run.duration).seconds, fadeIn: continuous ? 0 : 0.008, fadeOut: 0.008,
+                            clipStart: item.start.seconds, clipEnd: item.end.seconds, transitionIn: 0, transitionOut: 0,
+                            inRamp: incomingRamp, outRamp: outgoingRamp, userFadeIn: item.fadeIn, userFadeOut: item.fadeOut, owner: item.id,
+                            initialOwner: continuous ? envelopes[lane].last?.owner : nil,
+                            initialVolume: continuous ? envelopes[lane].last?.volume : nil, censors: timeline.censorSpans(for: item), volume: item.gain))
+                    }
                 }
             }
         }
-        let leases = sourceSounds.values.compactMap { $0.lease }
-        if !leases.isEmpty {
-            objc_setAssociatedObject(composition, &sourceSoundKey, leases, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        if !soundLeases.isEmpty {
+            objc_setAssociatedObject(composition, &sourceSoundKey, soundLeases, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
         var parameters: [AVAudioMixInputParameters] = []
         for (i, track) in tracks.enumerated() {

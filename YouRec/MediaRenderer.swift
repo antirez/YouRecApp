@@ -1,4 +1,6 @@
+#if canImport(Cinematic)
 import Cinematic
+#endif
 @preconcurrency import AVFoundation
 import Foundation
 import Accelerate
@@ -530,50 +532,85 @@ enum MediaRenderer {
         return CGSize(width: (abs(bounds.width) / 2).rounded() * 2, height: (abs(bounds.height) / 2).rounded() * 2)
     }
 
-    // Resolve alternatives on a source movie only. Composition tracks are
-    // independent timeline lanes and must all participate in the final mix.
-    static func sourceAudioOutput(_ asset: AVAsset, mix: AVAudioMix? = nil) async throws -> AVAssetReaderAudioMixOutput? {
-        var tracks = try await asset.loadTracks(withMediaType: .audio)
-        guard !tracks.isEmpty else { return nil }
-        var audioMix = mix
+    struct Soundtrack {
+        var tracks: [AVAssetTrack]
+        var mix: AVAudioMix?
         var settings: [String: Any] = [:]
-        if asset is AVURLAsset, mix == nil {
-            var selected = tracks[0]
-            if tracks.count > 1 {
-                for track in tracks where try await track.load(.isEnabled) {
-                    selected = track
-                    break
-                }
+
+        func readerOutput() -> AVAssetReaderAudioMixOutput? {
+            guard !tracks.isEmpty else { return nil }
+            var pcm = settings
+            pcm.merge([
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
+                AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]) { _, requested in requested }
+            let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: pcm)
+            output.audioMix = mix
+            return output
+        }
+    }
+
+    static func soundtrack(_ asset: AVAsset, mix: AVAudioMix? = nil) async throws -> Soundtrack {
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard asset is AVURLAsset, mix == nil, !tracks.isEmpty else { return Soundtrack(tracks: tracks, mix: mix) }
+        var selected = tracks
+        var groups: [Set<CMPersistentTrackID>] = []
+        if tracks.count > 1 {
+            groups = try await asset.load(.trackGroups).map { Set($0.trackIDs.map(\.int32Value)) }
+            var enabled = Set<CMPersistentTrackID>()
+            for track in tracks where try await track.load(.isEnabled) { enabled.insert(track.trackID) }
+            // Alternate groups contain variations of the same content. Ungrouped
+            // enabled tracks (for example, a mic and system audio) play together.
+            for group in groups {
+                let members = tracks.filter { group.contains($0.trackID) }
+                guard members.count > 1 else { continue }
+                let chosen = members.first { enabled.contains($0.trackID) } ?? members[0]
+                enabled.subtract(members.map(\.trackID))
+                enabled.insert(chosen.trackID)
             }
-            tracks = [selected]
-            if #available(iOS 26, macOS 26, macCatalyst 26, *),
-               CNAssetSpatialAudioInfo.isSupported,
-               await CNAssetSpatialAudioInfo.assetContainsSpatialAudio(asset: asset) {
+            selected = tracks.filter { enabled.contains($0.trackID) }
+            if selected.isEmpty { selected = [tracks[0]] }
+        }
+        var result = Soundtrack(tracks: selected)
+        #if canImport(Cinematic)
+        if #available(iOS 26, macOS 26, macCatalyst 26, *), CNAssetSpatialAudioInfo.isSupported {
+            // An ordinary mono/stereo source has no spatial mix to resolve.
+            let mayBeSpatial: Bool
+            if tracks.count == 1 {
+                mayBeSpatial = try await tracks[0].load(.formatDescriptions).contains {
+                    CMFormatDescriptionGetMediaSubType($0) == kAudioFormatAPAC ||
+                    (CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mChannelsPerFrame ?? 0) > 2
+                }
+            } else { mayBeSpatial = true }
+            if mayBeSpatial, await CNAssetSpatialAudioInfo.assetContainsSpatialAudio(asset: asset) {
                 let info = try await CNAssetSpatialAudioInfo(asset: asset)
-                // A delivered stereo rendition can already contain the Photos edit.
-                // Use it when the spatial metadata requests no further processing.
-                if info.defaultRenderingStyle != .standard || selected.trackID == info.defaultSpatialAudioTrack.trackID {
-                    tracks = [info.defaultSpatialAudioTrack]
-                    audioMix = info.audioMix(effectIntensity: info.defaultEffectIntensity, renderingStyle: info.defaultRenderingStyle)
-                    settings = info.assetReaderOutputSettings(for: .stereo)
+                let spatial = info.defaultSpatialAudioTrack
+                if info.defaultRenderingStyle != .standard || selected.contains(where: { $0.trackID == spatial.trackID }) {
+                    let fallbacks = try await spatial.loadAssociatedTracks(ofType: .audioFallback)
+                    let alternatives = groups.first { $0.contains(spatial.trackID) } ?? []
+                    result.tracks = [spatial] + selected.filter { track in
+                        track.trackID != spatial.trackID && !alternatives.contains(track.trackID) &&
+                        !fallbacks.contains { $0.trackID == track.trackID }
+                    }
+                    result.mix = info.audioMix(effectIntensity: info.defaultEffectIntensity, renderingStyle: info.defaultRenderingStyle)
+                    result.settings = info.assetReaderOutputSettings(for: .stereo)
                 }
             }
         }
-        // Preserve Apple's stereo layout and request the PCM format consumed by YouRec.
-        settings.merge([
-            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
-            AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false
-        ]) { _, requested in requested }
-        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: settings)
-        output.audioMix = audioMix
-        return output
+        #endif
+        return result
     }
 
-    private static func audioReader(_ asset: AVAsset, mix: AVAudioMix? = nil) async throws -> (AVAssetReader, AVAssetReaderAudioMixOutput)? {
+    static func sourceAudioOutput(_ asset: AVAsset, mix: AVAudioMix? = nil) async throws -> AVAssetReaderAudioMixOutput? {
+        try await soundtrack(asset, mix: mix).readerOutput()
+    }
+
+    private static func audioReader(_ asset: AVAsset, mix: AVAudioMix? = nil, range: CMTimeRange? = nil) async throws -> (AVAssetReader, AVAssetReaderAudioMixOutput)? {
         guard let output = try await sourceAudioOutput(asset, mix: mix) else { return nil }
         let reader = try AVAssetReader(asset: asset)
+        if let range { reader.timeRange = range }
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw ProjectError.invalidMedia }
         reader.add(output)
@@ -681,8 +718,9 @@ enum MediaRenderer {
         return SourceWaveform(duration: duration, peaks: peaks, rms: rms, speech: meter?.probabilities)
     }
 
-    static func processedAudio(asset: AVAsset, duration: Double, effects: [AudioEffect], outputURL: URL, mix: AVAudioMix? = nil, progress: @escaping @Sendable (Double) -> Void) async throws -> Float {
-        guard let (reader, output) = try await audioReader(asset, mix: mix) else { return 0 }
+    static func processedAudio(asset: AVAsset, duration: Double, effects: [AudioEffect], outputURL: URL, mix: AVAudioMix? = nil, sourceStart: Double? = nil, progress: @escaping @Sendable (Double) -> Void) async throws -> Float {
+        let range = sourceStart.map { CMTimeRange(start: TransitionRenderer.time($0), duration: TransitionRenderer.time(duration)) }
+        guard let (reader, output) = try await audioReader(asset, mix: mix, range: range) else { return 0 }
         defer { if reader.status == .reading { reader.cancelReading() } }
         let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
         var fileSettings = format.settings
@@ -713,7 +751,7 @@ enum MediaRenderer {
             try Task.checkCancellation()
             let timestamp = sample.presentationTimeStamp.seconds
             guard timestamp.isFinite else { throw ProjectError.invalidMedia }
-            let target = max(0, Int64((timestamp * 48000).rounded()))
+            let target = Int64(((timestamp - (sourceStart ?? 0)) * 48000).rounded())
             try silence(until: target)
             let data = try floats(sample)
             try write(data, skip: min(data.count / 2, Int(max(0, written - target))))

@@ -480,29 +480,75 @@ func trackMediaTests(root: URL) async throws {
 }
 
 
+/// With no alternate group the two tracks are simultaneous stems. Only the
+/// first contains the opening tone and only the second contains the later one.
+private func independentSoundtrackTests(root: URL) async throws {
+    let folder = root.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let url = folder.appendingPathComponent("independent.mov")
+    try FileManager.default.copyItem(at: root.appendingPathComponent("alternate-audio.mov"), to: url)
+    let movie = AVMutableMovie(url: url)
+    for track in movie.tracks(withMediaType: .audio) {
+        track.alternateGroupID = 0
+        track.isEnabled = true
+    }
+    try movie.writeHeader(to: url, fileType: .mov, options: .addMovieHeaderToDestination)
+
+    var project = Project(title: "Independent soundtracks")
+    project.append(SourceMedia(filename: url.lastPathComponent, duration: 4))
+    let timeline = try await MediaRenderer.timeline(project: project, folder: folder)
+    try require(timeline.composition.tracks(withMediaType: .audio).count == 2, "Timeline inserts independent tracks directly")
+    let output = folder.appendingPathComponent("mixed.mp4")
+    _ = try await MediaRenderer.render(project: project, folder: folder, destination: output) { _ in }
+    for range in [0.2...0.8, 2.4...3.4] {
+        let peak = try await ExportAudioLevel.peak(asset: AVURLAsset(url: output), mix: nil, duration: 4, ranges: [EditInterval(range)])
+        try require(peak > 0.05, "Independent stem survives export at \(range)")
+    }
+    let waveform = try await SourceMediaCache.shared.waveform(source: project.sources[0], folder: folder)
+    try require(waveform.peak(at: 0.5) > 0.05 && waveform.peak(at: 3) > 0.05, "Both stems appear in the waveform")
+    var edit = project.edit
+    edit.timeline.enhance([AudioEffect(kind: .gain, amount: 6)], selection: edit.timeline.entireSelection())
+    project.commit(edit)
+    let preview = try await SourceMediaCache.shared.prepared(project: project, folder: folder, audioPreviewRange: 2...2.5) { _ in }
+    let peak = try await ExportAudioLevel.peak(asset: preview.media.composition, mix: preview.media.audioMix,
+                                               duration: 4, ranges: [EditInterval(2.1...2.4)])
+    try require(peak > 0.1, "A scoped enhancement hears the second stem at its source time")
+    let cache = ProjectCacheLocation.root(in: folder)
+    let files = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil).filter { $0.pathExtension == "caf" }
+    try require(!files.isEmpty, "The preview wrote its scoped audio")
+    for file in files {
+        let audio = try AVAudioFile(forReading: file)
+        try require(audio.length <= 24_001, "A half-second preview only decodes its requested interval")
+    }
+}
+
 func exportAudioLevelTests(root: URL) async throws {
+    let alternateFolder = root.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: alternateFolder, withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: root.appendingPathComponent("alternate-audio.mov"), to: alternateFolder.appendingPathComponent("alternate-audio.mov"))
     var alternate = Project(title: "Enabled soundtrack")
     alternate.append(SourceMedia(filename: "alternate-audio.mov", duration: 4))
-    let alternateCheckpoint = ExportCheckpoint(folder: root)
+    let alternateCheckpoint = ExportCheckpoint(folder: alternateFolder)
     try alternateCheckpoint.prepare(alternate)
-    let alternateMovie = root.appendingPathComponent("alternate-export.mp4")
-    _ = try await MediaRenderer.render(project: alternate, folder: root, destination: alternateMovie, checkpoint: alternateCheckpoint) { _ in }
+    let alternateMovie = alternateFolder.appendingPathComponent("alternate-export.mp4")
+    _ = try await MediaRenderer.render(project: alternate, folder: alternateFolder, destination: alternateMovie, checkpoint: alternateCheckpoint) { _ in }
     let peak = try await ExportAudioLevel.peak(asset: AVURLAsset(url: alternateMovie), mix: nil, duration: 4)
     let early = try await ExportAudioLevel.peak(asset: AVURLAsset(url: alternateMovie), mix: nil, duration: 4,
                                                 ranges: [EditInterval(0.2...0.8)])
     try require(peak > 0.05 && early < 0.001, "Export preserves the enabled track’s quiet introduction and later tone")
-    let sourceWave = try await SourceMediaCache.shared.waveform(source: alternate.sources[0], folder: root)
+    let sourceWave = try await SourceMediaCache.shared.waveform(source: alternate.sources[0], folder: alternateFolder)
     try require(sourceWave.peak(at: 0.5) < 0.001 && sourceWave.peak(at: 2) > 0.05, "Source waveform uses the same soundtrack")
     var enhanced = alternate.edit
     enhanced.timeline.enhance([AudioEffect(kind: .gain, amount: 6)], selection: enhanced.timeline.entireSelection())
     alternate.commit(enhanced)
-    let preview = try await SourceMediaCache.shared.prepared(project: alternate, folder: root, audioPreviewRange: 0...4) { _ in }
+    let preview = try await SourceMediaCache.shared.prepared(project: alternate, folder: alternateFolder, audioPreviewRange: 0...4) { _ in }
     let previewEarly = try await ExportAudioLevel.peak(asset: preview.media.composition, mix: preview.media.audioMix,
                                                        duration: 4, ranges: [EditInterval(0.2...0.8)])
     let previewTone = try await ExportAudioLevel.peak(asset: preview.media.composition, mix: preview.media.audioMix,
                                                       duration: 4, ranges: [EditInterval(1.5...2)])
     try require(previewEarly < 0.001 && previewTone > 0.1, "Enhancement preview applies gain to the enabled soundtrack")
     try alternateCheckpoint.discard()
+    try await independentSoundtrackTests(root: root)
 
     let folder = root.appendingPathComponent("export-audio-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

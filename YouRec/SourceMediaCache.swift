@@ -181,17 +181,13 @@ actor SourceMediaCache {
         try? excluded.setResourceValues(values)
         return cache
     }
-    /// Materialize alternate or spatial sound before inserting it into a composition,
-    /// where the original track associations and Audio Mix metadata are no longer available.
-    func timelineSound(_ url: URL, duration: Double, folder: URL) async throws -> (url: URL, lease: SourceCacheLease?) {
-        let asset = AVURLAsset(url: url)
-        let tracks = try await asset.loadTracks(withMediaType: .audio)
-        if tracks.count < 2 {
-            guard let track = tracks.first,
-                  try await track.load(.formatDescriptions).contains(where: { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatAPAC })
-            else { return (url, nil) }
-        }
-        let identity = try await fingerprint(url) + "|source-mix-v1|" + ProcessInfo.processInfo.operatingSystemVersionString + "|" + String(duration)
+    /// Only a mix that cannot be inserted as composition tracks needs temporary
+    /// PCM. Keep the source clock explicit so a trimmed take or inspector
+    /// preview reads and reserves space for precisely its audible interval.
+    func renderedSound(_ asset: AVURLAsset, range: ClosedRange<Double>, folder: URL) async throws -> (url: URL, lease: SourceCacheLease) {
+        let duration = range.upperBound - range.lowerBound
+        let info = try asset.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let identity = "source-mix-v2|\(asset.url.path)|\(info.fileSize ?? 0)|\(info.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(ProcessInfo.processInfo.operatingSystemVersionString)|\(range)"
         let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         let cache = try cacheFolder(folder)
         let destination = cache.appendingPathComponent(key + ".caf")
@@ -203,7 +199,7 @@ actor SourceMediaCache {
             try prune(cache, reserving: Int64(ceil(duration * 48000 * 8)))
             let temp = cache.appendingPathComponent(UUID().uuidString + ".working.caf")
             defer { try? FileManager.default.removeItem(at: temp) }
-            _ = try await MediaRenderer.processedAudio(asset: asset, duration: duration, effects: [], outputURL: temp) { _ in }
+            _ = try await MediaRenderer.processedAudio(asset: asset, duration: duration, effects: [], outputURL: temp, sourceStart: range.lowerBound) { _ in }
             try Task.checkCancellation()
             try FileManager.default.moveItem(at: temp, to: destination)
         }
@@ -354,10 +350,8 @@ actor SourceMediaCache {
         let cache = try cacheFolder(folder), encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         for key in requests.keys.sorted() {
             let request = requests[key]!, sourceURL = folder.appendingPathComponent(request.source.filename)
-            let sound = try await timelineSound(sourceURL, duration: request.source.duration, folder: folder)
-            defer { withExtendedLifetime(sound.lease) {} }
-            let asset = AVURLAsset(url: sound.url)
-            guard let track = try await asset.loadTracks(withMediaType: .audio).first else { continue }
+            let asset = AVURLAsset(url: sourceURL)
+            guard try await !asset.loadTracks(withMediaType: .audio).isEmpty else { continue }
             let info = try sourceURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             for span in request.spans {
                 try Task.checkCancellation()
@@ -376,14 +370,8 @@ actor SourceMediaCache {
                     try prune(cache, reserving: Int64(ceil(duration * 48000 * 8 * Double(request.effects.count + 3))))
                     let raw = cache.appendingPathComponent(UUID().uuidString + ".working.caf"), output = cache.appendingPathComponent(UUID().uuidString + ".working.caf")
                     defer { for url in [raw, output] { try? FileManager.default.removeItem(at: url) } }
-                    let excerpt = AVMutableComposition()
-                    guard let audio = excerpt.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw ProjectError.invalidMedia }
-                    let selected = CMTimeRange(start: TransitionRenderer.time(span.lowerBound), duration: TransitionRenderer.time(duration))
-                    let available = try await track.load(.timeRange)
-                    let actual = CMTimeRangeGetIntersection(selected, otherRange: available)
-                    if actual.duration > .zero { try audio.insertTimeRange(actual, of: track, at: actual.start - selected.start) }
                     let index = done
-                    _ = try await MediaRenderer.processedAudio(asset: excerpt, duration: duration, effects: [], outputURL: raw) { progress((Double(index) + $0 * 0.15) / Double(total)) }
+                    _ = try await MediaRenderer.processedAudio(asset: asset, duration: duration, effects: [], outputURL: raw, sourceStart: span.lowerBound) { progress((Double(index) + $0 * 0.15) / Double(total)) }
                     let processing = Task.detached(priority: .userInitiated) {
                         try OfflineAudioPipeline.process(input: raw, effects: request.effects, output: output) { progress((Double(index) + 0.15 + $0 * 0.8) / Double(total)) }
                     }
