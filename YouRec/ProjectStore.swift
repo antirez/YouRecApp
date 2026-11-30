@@ -423,7 +423,7 @@ final class ProjectStore: ObservableObject {
         }
     }
 
-    func insertVideos(_ items: [PHPickerResult], into id: UUID, at position: Double, site: VideoInsertionSite? = nil,
+    func insertVideos(_ items: [NSItemProvider], into id: UUID, at position: Double, site: VideoInsertionSite? = nil,
                       completion: @escaping (Result<Double, Error>) -> Void) {
         insertMedia(count: items.count, origin: "Photos", into: id, at: position, site: site, load: { index in
             try await ImportedPhotoMedia.load(items[index])
@@ -472,7 +472,7 @@ final class ProjectStore: ObservableObject {
         }
     }
 
-    func newProjectFromPhotos(_ items: [PHPickerResult], completed: @escaping () -> Void) {
+    func newProjectFromPhotos(_ items: [NSItemProvider], completed: @escaping () -> Void) {
         guard !items.isEmpty, !importing else { return }
         let project = Project(title: newProjectTitle)
         importing = true; operationProgress = 0

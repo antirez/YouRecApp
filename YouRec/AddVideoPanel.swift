@@ -12,7 +12,7 @@ struct AddVideoPanel: View {
     let inserted: (Int, Double) -> Void
 
     @State private var choosingPhotos = false
-    @State private var retryItems: [PHPickerResult] = []
+    @State private var retryItems: [NSItemProvider] = []
     @State private var loading = false
     @State private var cancelling = false
     @State private var problem: String?
@@ -130,7 +130,7 @@ struct AddVideoPanel: View {
         return "Choose photos and videos in playback order. \(placement) Each photo lasts \(PhotoClip.seconds) seconds."
     }
 
-    private func importPhotos(_ items: [PHPickerResult]) {
+    private func importPhotos(_ items: [NSItemProvider]) {
         guard !loading else { return }
         loading = true; cancelling = false; problem = nil; retryItems = items
         store.insertVideos(items, into: project.id, at: position, site: site) { result in
